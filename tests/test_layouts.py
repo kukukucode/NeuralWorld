@@ -5,8 +5,9 @@ from collections import deque
 import pytest
 
 from game import Action, NeuralWorldEnv
-from game.layouts import CHALLENGE_LAYOUTS, generate_maze, parse_layout
+from game.layouts import CHALLENGE_LAYOUTS, generate_box_maze, generate_maze, maze_distances, parse_layout
 from game.objects import ACTION_DELTAS
+from game.physics import shortest_solution_steps
 
 
 def test_layout_requires_closed_boundary() -> None:
@@ -66,4 +67,14 @@ def test_generated_mazes_have_a_path_without_moving_the_box() -> None:
                     pending.append(neighbor)
         assert state.goal in reachable, f"seed {seed}"
         assert len(reachable) == width * height - len(blocked), f"seed {seed}"
+
+
+def test_generated_box_gates_have_a_route_that_requires_a_push() -> None:
+    assert generate_box_maze(42) == generate_box_maze(42)
+    assert generate_box_maze(42) != generate_box_maze(43)
+    for seed in range(100):
+        state, width, height = parse_layout(generate_box_maze(seed))
+        assert (width, height) == (9, 9)
+        assert state.player not in maze_distances(state), f"seed {seed} can bypass the box"
+        assert shortest_solution_steps(state) is not None, f"seed {seed} has no solution"
 

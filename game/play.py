@@ -11,8 +11,9 @@ import numpy as np
 
 from game._version import APP_NAME
 from game.env import NeuralWorldEnv
-from game.layouts import CHALLENGE_LAYOUTS, generate_maze, shortest_maze_steps
+from game.layouts import CHALLENGE_LAYOUTS, generate_box_maze, generate_maze
 from game.objects import Action
+from game.physics import shortest_solution_steps
 
 DEFAULT_CHECKPOINT = Path("artifacts/v0.2/state_mlp.pt")
 WATCH_STEP_MS = 350
@@ -23,7 +24,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=f"Play {APP_NAME}")
     parser.add_argument("--seed", type=int, help="replay a layout seed (default: 0 or a new random maze seed)")
     parser.add_argument(
-        "--layout", choices=(*CHALLENGE_LAYOUTS, "random-maze"),
+        "--layout", choices=(*CHALLENGE_LAYOUTS, "random-maze", "random-box-maze"),
         help="select a fixed challenge or a procedurally generated maze",
     )
     parser.add_argument("--watch", action="store_true", help="watch the AI play automatically")
@@ -42,11 +43,12 @@ def main() -> None:
     )
     parser.add_argument("--music-rules", type=Path, help="JSON overrides for soundtrack rules")
     args = parser.parse_args()
-    random_maze = args.layout == "random-maze"
+    generators = {"random-maze": generate_maze, "random-box-maze": generate_box_maze}
+    maze_generator = generators.get(args.layout)
     if args.seed is not None and args.seed < 0:
         parser.error("--seed must be non-negative")
-    if args.next_maze_on_best and not (args.watch and random_maze):
-        parser.error("--next-maze-on-best requires --watch --layout random-maze")
+    if args.next_maze_on_best and not (args.watch and maze_generator):
+        parser.error("--next-maze-on-best requires --watch with a random maze layout")
 
     try:
         import pygame
@@ -96,10 +98,10 @@ def main() -> None:
     }
 
     seed = args.seed
-    if random_maze:
+    if maze_generator is not None:
         if seed is None:
             seed = randbits(32)
-        layout = generate_maze(seed)
+        layout = maze_generator(seed)
         print(f"Maze seed: {seed}")
     else:
         seed = 0 if seed is None else seed
@@ -107,7 +109,7 @@ def main() -> None:
     env = NeuralWorldEnv(render_mode="human", layout=layout)
 
     def reset_round() -> dict[str, object]:
-        options = {"layout": layout} if random_maze else None
+        options = {"layout": layout} if maze_generator is not None else None
         observation, _ = env.reset(seed=seed, options=options)
         return observation
 
@@ -130,7 +132,7 @@ def main() -> None:
 
         rng = np.random.default_rng(seed) if planner is not None else None
         next_move = pygame.time.get_ticks() + WATCH_STEP_MS
-        best_steps = shortest_maze_steps(env.state) if random_maze and planner is not None else None
+        best_steps = shortest_solution_steps(env.state) if maze_generator and planner is not None else None
         next_maze_at = None
         paused = False
         result = ""
@@ -169,16 +171,16 @@ def main() -> None:
             if running and planner is not None:
                 now = pygame.time.get_ticks()
                 if restart_watch or (not paused and next_maze_at is not None and now >= next_maze_at):
-                    if random_maze:
+                    if maze_generator is not None:
                         previous_layout = layout
                         while layout == previous_layout:
                             seed += 1
-                            layout = generate_maze(seed)
+                            layout = maze_generator(seed)
                         print(f"Maze seed: {seed}")
                     observation = reset_round()
                     rng = np.random.default_rng(seed)
                     next_move = now + WATCH_STEP_MS
-                    best_steps = shortest_maze_steps(env.state) if random_maze else None
+                    best_steps = shortest_solution_steps(env.state) if maze_generator else None
                     next_maze_at = None
                     paused = False
                     result = ""
@@ -203,7 +205,7 @@ def main() -> None:
                 status = "Paused" if paused else result or "Playing"
                 action = last_action.name if last_action is not None else "–"
                 title = f"{APP_NAME} | AI Watch | {status} | Step {env.state.step_count} | {action}"
-                if random_maze:
+                if maze_generator is not None:
                     title += f" | Best {best_steps} | Seed {seed}"
                 if title != caption:
                     pygame.display.set_caption(title)

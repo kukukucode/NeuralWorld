@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+
 from dataclasses import dataclass
 
 from game.objects import ACTION_DELTAS, Action, GameState
@@ -60,4 +62,21 @@ def apply_action(state: GameState, action: Action) -> MovementResult:
         pushed=pushed,
         collided=False,
     )
+
+
+def shortest_solution_steps(initial: GameState) -> int | None:
+    """Find the fewest legal moves to the goal, including any box pushes."""
+    pending = deque([(initial, 0)])
+    seen = {(initial.player, initial.box)}
+    while pending:
+        state, steps = pending.popleft()
+        if state.player == state.goal:
+            return steps
+        for action in (Action.UP, Action.DOWN, Action.LEFT, Action.RIGHT):
+            next_state = apply_action(state, action).state
+            positions = (next_state.player, next_state.box)
+            if positions not in seen:
+                seen.add(positions)
+                pending.append((next_state, steps + 1))
+    return None
 

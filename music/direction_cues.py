@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import Literal
 
 import numpy as np
 
-from game.objects import Action, Coordinate, GameState
-from game.physics import apply_action
+from game.objects import Action, GameState
+from game.physics import apply_action, shortest_solution_steps
 
 Cue = Literal["closer", "farther", "blocked", "neutral"]
 
@@ -21,11 +20,15 @@ PITCHES: dict[Cue, tuple[int, int, int]] = {
 }
 
 
-def cue_for_action(state: GameState, action: Action, distances: Mapping[Coordinate, int]) -> Cue:
+def cue_for_action(state: GameState, action: Action) -> Cue:
     preview = apply_action(state, action)
     if preview.collided or not preview.moved:
         return "blocked"
-    if distances[preview.state.player] < distances[state.player]:
+    after = shortest_solution_steps(preview.state)
+    if after is None:
+        return "blocked"
+    before = shortest_solution_steps(state)
+    if before is None or after < before:
         return "closer"
     return "farther"
 
