@@ -129,20 +129,26 @@ def generate_maze(seed: int) -> tuple[str, ...]:
     return tuple("".join(row) for row in grid)
 
 
-def shortest_maze_steps(state: GameState) -> int:
-    """Count the shortest route in a generated maze, where the box is a dead end."""
+def maze_distances(state: GameState) -> dict[Coordinate, int]:
+    """Return goal distances in a generated maze, whose box is in a dead end."""
     blocked = state.walls | {state.box}
-    pending = deque([(state.player, 0)])
-    seen = {state.player}
+    pending = deque([state.goal])
+    distances = {state.goal: 0}
     while pending:
-        cell, steps = pending.popleft()
-        if cell == state.goal:
-            return steps
+        cell = pending.popleft()
         for neighbor in _neighbors(cell):
-            if neighbor not in blocked and neighbor not in seen:
-                seen.add(neighbor)
-                pending.append((neighbor, steps + 1))
-    raise ValueError("generated maze has no route to its goal")
+            if neighbor not in blocked and neighbor not in distances:
+                distances[neighbor] = distances[cell] + 1
+                pending.append(neighbor)
+    return distances
+
+
+def shortest_maze_steps(state: GameState) -> int:
+    """Count the shortest route in a generated maze."""
+    try:
+        return maze_distances(state)[state.player]
+    except KeyError:
+        raise ValueError("generated maze has no route to its goal") from None
 
 
 def parse_layout(rows: Sequence[str]) -> tuple[GameState, int, int]:
