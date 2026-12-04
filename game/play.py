@@ -11,11 +11,12 @@ import numpy as np
 
 from game._version import APP_NAME
 from game.env import NeuralWorldEnv
-from game.layouts import CHALLENGE_LAYOUTS, generate_maze
+from game.layouts import CHALLENGE_LAYOUTS, generate_maze, shortest_maze_steps
 from game.objects import Action
 
 DEFAULT_CHECKPOINT = Path("artifacts/v0.2/state_mlp.pt")
 WATCH_STEP_MS = 350
+WATCH_NEXT_MAZE_MS = 1500
 
 
 def main() -> None:
@@ -27,6 +28,10 @@ def main() -> None:
     )
     parser.add_argument("--watch", action="store_true", help="watch the AI play automatically")
     parser.add_argument(
+        "--next-maze-on-best", action="store_true",
+        help="advance to the next random maze after an optimal clear",
+    )
+    parser.add_argument(
         "--watch-checkpoint", type=Path, default=DEFAULT_CHECKPOINT,
         help="trained model for the AI player",
     )
@@ -37,8 +42,11 @@ def main() -> None:
     )
     parser.add_argument("--music-rules", type=Path, help="JSON overrides for soundtrack rules")
     args = parser.parse_args()
+    random_maze = args.layout == "random-maze"
     if args.seed is not None and args.seed < 0:
         parser.error("--seed must be non-negative")
+    if args.next_maze_on_best and not (args.watch and random_maze):
+        parser.error("--next-maze-on-best requires --watch --layout random-maze")
 
     try:
         import pygame
@@ -88,7 +96,7 @@ def main() -> None:
     }
 
     seed = args.seed
-    if args.layout == "random-maze":
+    if random_maze:
         if seed is None:
             seed = randbits(32)
         layout = generate_maze(seed)
@@ -97,13 +105,19 @@ def main() -> None:
         seed = 0 if seed is None else seed
         layout = CHALLENGE_LAYOUTS.get(args.layout)
     env = NeuralWorldEnv(render_mode="human", layout=layout)
+
+    def reset_round() -> dict[str, object]:
+        options = {"layout": layout} if random_maze else None
+        observation, _ = env.reset(seed=seed, options=options)
+        return observation
+
     soundtrack = None
     try:
         if args.music and (env.width, env.height) != (forecaster.codec.width, forecaster.codec.height):
             parser.error("music checkpoint dimensions do not match the game")
         if planner is not None and (env.width, env.height) != (planner.codec.width, planner.codec.height):
             parser.error("watch checkpoint dimensions do not match the game")
-        observation, _ = env.reset(seed=seed)
+        observation = reset_round()
         if args.music:
             try:
                 soundtrack = SoundtrackPlayer(rules, forecaster(observation))
@@ -116,6 +130,8 @@ def main() -> None:
 
         rng = np.random.default_rng(seed) if planner is not None else None
         next_move = pygame.time.get_ticks() + WATCH_STEP_MS
+        best_steps = shortest_maze_steps(env.state) if random_maze and planner is not None else None
+        next_maze_at = None
         paused = False
         result = ""
         last_action = None
@@ -123,6 +139,7 @@ def main() -> None:
         running = True
         while running:
             music_dirty = False
+            restart_watch = False
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
@@ -132,14 +149,11 @@ def main() -> None:
                         running = False
                         break
                     elif event.key == pygame.K_r:
-                        observation, _ = env.reset(seed=seed)
-                        music_dirty = True
-                        if planner is not None:
-                            rng = np.random.default_rng(seed)
-                            next_move = pygame.time.get_ticks() + WATCH_STEP_MS
-                            paused = False
-                            result = ""
-                            last_action = None
+                        if planner is None:
+                            observation = reset_round()
+                            music_dirty = True
+                        else:
+                            restart_watch = True
                     elif planner is not None and event.key == pygame.K_SPACE:
                         paused = not paused
                         next_move = pygame.time.get_ticks() + WATCH_STEP_MS
@@ -150,10 +164,26 @@ def main() -> None:
                             if terminated and soundtrack is not None:
                                 soundtrack.play_goal()
                             pygame.time.wait(350)
-                            observation, _ = env.reset(seed=seed)
+                            observation = reset_round()
                             music_dirty = True
             if running and planner is not None:
                 now = pygame.time.get_ticks()
+                if restart_watch or (not paused and next_maze_at is not None and now >= next_maze_at):
+                    if random_maze:
+                        previous_layout = layout
+                        while layout == previous_layout:
+                            seed += 1
+                            layout = generate_maze(seed)
+                        print(f"Maze seed: {seed}")
+                    observation = reset_round()
+                    rng = np.random.default_rng(seed)
+                    next_move = now + WATCH_STEP_MS
+                    best_steps = shortest_maze_steps(env.state) if random_maze else None
+                    next_maze_at = None
+                    paused = False
+                    result = ""
+                    last_action = None
+                    music_dirty = True
                 if not paused and not result and now >= next_move:
                     assert rng is not None
                     last_action = planner.select_action(observation, rng)
@@ -162,13 +192,19 @@ def main() -> None:
                     music_dirty |= info["moved"]
                     if terminated:
                         result = "Goal reached"
+                        if env.state.step_count == best_steps:
+                            result = "Optimal clear"
+                            if args.next_maze_on_best:
+                                next_maze_at = now + WATCH_NEXT_MAZE_MS
                         if soundtrack is not None:
                             soundtrack.play_goal()
                     elif truncated:
                         result = "Step limit reached"
-                status = result or ("Paused" if paused else "Playing")
+                status = "Paused" if paused else result or "Playing"
                 action = last_action.name if last_action is not None else "–"
                 title = f"{APP_NAME} | AI Watch | {status} | Step {env.state.step_count} | {action}"
+                if random_maze:
+                    title += f" | Best {best_steps} | Seed {seed}"
                 if title != caption:
                     pygame.display.set_caption(title)
                     caption = title
