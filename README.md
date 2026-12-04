@@ -61,7 +61,7 @@ BGMは学習済みモデルで3手先までを見ます。衝突しそうなと�
 
 `python -m game.play --layout random-maze --music` は起動時に9×9の迷路を生成します。表示されたseedを `--seed 42` のように指定すると同じ迷路を再現でき、手動プレイでは `R` でその面をやり直せます。
 
-`python -m game.play --layout random-box-maze --seed 42 --music` では、通路をふさぐ箱を押して道を開けます。
+`python -m game.play --layout random-box-maze --seed 42 --music` では、通路をふさぐ箱を押して道を開けます。`--layout random-box-puzzle` では箱が通路の手前にあり、開通までに3回押す必要があります。
 
 `python -m game.play --watch --seed 42 --music` でAIの自動プレイを観戦できます。ウィンドウのタイトルに手数と操作が表示され、ゴールか手数上限で止まります。`Space` で一時停止・再開、`R` で再試行、`Esc` で終了します。ランダム迷路も選べますが、学習データにない面ではAIがゴールに着かない場合があります。
 
@@ -73,7 +73,9 @@ BGMは学習済みモデルで3手先までを見ます。衝突しそうなと�
 
 `C` で対照側を無音／同じ音に切り替え、`O` で開始側を変更、`B` で箱ゲートを切り替え、`N` で次のseed、`R` で同じ面をやり直します。どの操作も新しい比較を開始します。起動時なら `--box-gate`、`--control neutral`、`--first hint`、`--max-steps 100` で条件を選べます。箱ゲートでは箱押しも含めた最短手数で評価します。両方がゴールまたは手数上限に達すると、結果が `artifacts/sound_comparison/results.jsonl` に追記されます。同じ迷路を覚える影響を見るため、複数のseedで開始側を交互に変えて試せます。
 
-`python -m experiments.sound_comparison --watch --box-gate --seed 42` では、左の学習済みモデルと、右の経路ヒント付きモデルが同じタイミングで1手ずつ進みます。右は最短距離が縮む方向のヒントを直接使い、選んだ方向の音を鳴らします。`Space` で両方を一時停止・再開、`R` で再試行、`N` で次の迷路、`B` で箱ゲートを切り替えます。速度は `--step-ms 200` などで調整でき、結果は `artifacts/sound_comparison/ai_results.jsonl` に保存します。
+`python -m experiments.sound_comparison --watch --box-gate --seed 42` では、左の学習済みモデルと、右の経路ヒント付きモデルが同じタイミングで1手ずつ進みます。両方ともプレイヤーと箱の位置ごとに試した方向を記録し、ぶつかった方向を避けて探索します。右はさらに最短距離が縮む方向のヒントを使います。
+
+観戦中は `Space` で両方を一時停止し、`Tab` で面を選んで矢印キーで操作できます。もう一度 `Space` で両方のAIを再開します。`R` で再試行、`N` で次の迷路、`B` で通常迷路・1回押しの箱ゲート・3回押しの箱パズルを切り替えます。3回押しの面は `--box-puzzle` でも起動できます。速度は `--step-ms 200` などで調整でき、結果は `artifacts/sound_comparison/ai_results.jsonl` に保存します。手動操作を挟んだ試行には `mixed_watch` と手動操作の回数を記録します。
 
 ## 研究計画：自己主導探索と経験記憶（MIT Ekoの着想）
 

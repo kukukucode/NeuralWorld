@@ -151,9 +151,10 @@ def shortest_maze_steps(state: GameState) -> int:
         raise ValueError("generated maze has no route to its goal") from None
 
 
-def generate_box_maze(seed: int) -> tuple[str, ...]:
+def generate_box_maze(seed: int, *, hard: bool = False) -> tuple[str, ...]:
     """Put a movable box across a required turn, with a pocket to push it into."""
     rng = Random(seed)
+    pushes = 3 if hard else 1
     for attempt in range(32):
         rows = generate_maze(seed if attempt == 0 else rng.getrandbits(64))
         state, width, height = parse_layout(rows)
@@ -167,9 +168,14 @@ def generate_box_maze(seed: int) -> tuple[str, ...]:
             ))
 
         gates = []
-        for previous, gate in zip(route, route[1:-1]):
+        for index, gate in enumerate(route[pushes:-1], start=pushes):
             x, y = gate
-            pocket = (2 * x - previous[0], 2 * y - previous[1])
+            dx, dy = x - route[index - 1][0], y - route[index - 1][1]
+            # A longer straight approach lets the box start farther from the pocket.
+            if route[index - pushes] != (x - pushes * dx, y - pushes * dy):
+                continue
+            box = (x - (pushes - 1) * dx, y - (pushes - 1) * dy)
+            pocket = (x + dx, y + dy)
             px, py = pocket
             if pocket not in state.walls:
                 continue
@@ -180,7 +186,7 @@ def generate_box_maze(seed: int) -> tuple[str, ...]:
             if far_room in route or far_room in state.walls:
                 continue
             if sum(cell not in state.walls for cell in _neighbors(far_room)) == 1:
-                gates.append((gate, pocket, far_room))
+                gates.append((box, pocket, far_room))
 
         if gates:
             (x, y), (px, py), (fx, fy) = rng.choice(gates)

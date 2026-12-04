@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -14,6 +15,7 @@ import pygame
 from game import Action, NeuralWorldEnv
 from game._version import APP_NAME
 from game.layouts import generate_box_maze, generate_maze
+from game.objects import Coordinate
 from game.physics import shortest_solution_steps
 from music.direction_cues import PITCHES, Cue, cue_for_action, cue_pcm
 
@@ -22,6 +24,8 @@ if TYPE_CHECKING:
 
 Control = Literal["silent", "neutral"]
 Condition = Literal["silent", "neutral", "hint", "model", "model_with_hint"]
+MazeKind = Literal["standard", "box_gate", "box_puzzle"]
+MoveKey = tuple[Coordinate, Coordinate, Action]
 DEFAULT_OUTPUT = Path("artifacts/sound_comparison/results.jsonl")
 WATCH_OUTPUT = Path("artifacts/sound_comparison/ai_results.jsonl")
 DEFAULT_CHECKPOINT = Path("artifacts/v0.2/state_mlp.pt")
@@ -41,6 +45,10 @@ LABELS = {
     "silent": "Silent control", "neutral": "Neutral tone control", "hint": "Directional hints",
     "model": "Model only", "model_with_hint": "Model + route hints",
 }
+MAZE_LABELS: dict[MazeKind, str] = {
+    "standard": "Standard maze", "box_gate": "Box gate", "box_puzzle": "Box puzzle (3 pushes)",
+}
+MAZE_KINDS = tuple(MAZE_LABELS)
 
 
 @dataclass
@@ -50,15 +58,23 @@ class Trial:
     collisions: int = 0
     pushes: int = 0
     previews: int = 0
+    manual_moves: int = 0
     outcome: str | None = None
     last_action: Action | None = None
+    attempts: Counter[MoveKey] = field(default_factory=Counter)
+    blocked_attempts: set[MoveKey] = field(default_factory=set)
 
     @property
     def steps(self) -> int:
         return self.env.state.step_count
 
     def move(self, action: Action) -> None:
+        state = self.env.state
         _, _, terminated, truncated, info = self.env.step(action)
+        key = (state.player, state.box, action)
+        self.attempts[key] += 1
+        if info["collided"]:
+            self.blocked_attempts.add(key)
         self.last_action = action
         self.collisions += info["collided"]
         self.pushes += info["pushed"]
@@ -67,22 +83,29 @@ class Trial:
         elif truncated:
             self.outcome = "step_limit"
 
+    def exploration_actions(self) -> tuple[Action, ...]:
+        state = self.env.state
+        keys = [(state.player, state.box, action) for action in ARROWS.values()]
+        choices = [key for key in keys if key not in self.blocked_attempts] or keys
+        least_tried = min(self.attempts[key] for key in choices)
+        return tuple(key[2] for key in choices if self.attempts[key] == least_tried)
+
 
 class Comparison:
     """A pair of independent trials using one maze and one step limit."""
 
     def __init__(
         self, seed: int, max_steps: int, control: Control, first: int, *,
-        box_gate: bool = False, watch: bool = False,
+        box_gate: bool = False, watch: bool = False, hard_box: bool = False,
     ) -> None:
         self.seed = seed
         self.max_steps = max_steps
         self.control = control
         self.first = first
         self.active = first
-        self.box_gate = box_gate
+        self.maze_kind: MazeKind = "box_puzzle" if hard_box else "box_gate" if box_gate else "standard"
         self.watch = watch
-        layout = generate_box_maze(seed) if box_gate else generate_maze(seed)
+        layout = generate_maze(seed) if self.maze_kind == "standard" else generate_box_maze(seed, hard=hard_box)
         conditions = ("model", "model_with_hint") if watch else (control, "hint")
         self.trials = tuple(
             Trial(
@@ -109,9 +132,10 @@ class Comparison:
             self.order.append(trial.condition)
         if not preview:
             trial.move(action)
+            trial.manual_moves += int(self.watch)
             return None
         trial.previews += 1
-        if trial.condition == "silent":
+        if trial.condition in ("silent", "model"):
             return None
         if trial.condition == "neutral":
             return "neutral"
@@ -125,7 +149,7 @@ class Comparison:
                 continue
             env = trial.env
             observation = env.state.observation(width=env.width, height=env.height)
-            action = planner.select_action(observation, rng)
+            action = planner.select_action(observation, rng, first_actions=trial.exploration_actions())
             if trial.condition == "model_with_hint":
                 cue = cue_for_action(env.state, action)
                 if cue != "closer":
@@ -139,24 +163,32 @@ class Comparison:
     def result(self) -> dict[str, object] | None:
         if any(trial.outcome is None for trial in self.trials):
             return None
+        mode = "human"
+        if self.watch:
+            mode = "mixed_watch" if any(trial.manual_moves for trial in self.trials) else "ai_watch"
+        conditions = {
+            trial.condition: {
+                "outcome": trial.outcome,
+                "steps": trial.steps,
+                "collisions": trial.collisions,
+                "pushes": trial.pushes,
+                "preview_requests": trial.previews,
+            }
+            for trial in self.trials
+        }
         result: dict[str, object] = {
-            "mode": "ai_watch" if self.watch else "human",
+            "mode": mode,
             "seed": self.seed,
-            "maze": "box_gate" if self.box_gate else "standard",
+            "maze": self.maze_kind,
             "max_steps": self.max_steps,
             "shortest_steps": self.best,
-            "conditions": {
-                trial.condition: {
-                    "outcome": trial.outcome,
-                    "steps": trial.steps,
-                    "collisions": trial.collisions,
-                    "pushes": trial.pushes,
-                    "preview_requests": trial.previews,
-                }
-                for trial in self.trials
-            },
+            "conditions": conditions,
         }
-        if not self.watch:
+        if self.watch:
+            result["exploration"] = "least_tried_unblocked"
+            for trial in self.trials:
+                conditions[trial.condition]["manual_moves"] = trial.manual_moves
+        else:
             result.update(order=self.order, interleaved=self.interleaved)
         return result
 
@@ -170,12 +202,14 @@ def draw_comparison(
     secondary = "#b7c6d9"
     title = "AI move comparison" if pair.watch else "Sound hint comparison"
     screen.blit(title_font.render(title, True, foreground), (MARGIN, 16))
-    maze = "Box gate" if pair.box_gate else "Standard maze"
+    maze = MAZE_LABELS[pair.maze_kind]
     subtitle = f"{maze}    Seed {pair.seed}    Shortest {pair.best}    Limit {pair.max_steps}"
     screen.blit(font.render(subtitle, True, secondary), (MARGIN, 53))
     for index, trial in enumerate(pair.trials):
         x = MARGIN + index * (BOARD_SIZE + GAP)
-        active = trial.outcome is None and not paused if pair.watch else index == pair.active
+        active = index == pair.active
+        if pair.watch and not paused:
+            active = trial.outcome is None
         border = "#71d9c6" if active else "#34455a"
         label_color = border if active else foreground
         screen.blit(font.render(LABELS[trial.condition], True, label_color), (x, 90))
@@ -188,7 +222,8 @@ def draw_comparison(
         counts = f"Steps {trial.steps}   Hits {trial.collisions}   Pushes {trial.pushes}   Previews {trial.previews}"
         if pair.watch:
             action = trial.last_action.name if trial.last_action is not None else "-"
-            status = f"{status or ('Paused' if paused else 'Playing')}   Last move {action}"
+            current = "Manual control" if paused and active else "Paused" if paused else "Playing"
+            status = f"{status or current}   Last move {action}"
             counts = f"Steps {trial.steps}   Hits {trial.collisions}   Pushes {trial.pushes}"
         else:
             status = status or ("Active" if active else "Waiting")
@@ -198,10 +233,12 @@ def draw_comparison(
     if saved:
         help_text = "Pair saved.   N Next maze   O Change starting side   C Change control   R Retry   Esc Exit"
     if pair.watch:
-        help_text = (
-            "Pair saved.   B Box   N Next maze   R Retry   Esc Exit" if saved
-            else "Space Pause/Resume   B Box   R Retry both   N Next maze   Esc Exit"
-        )
+        if saved:
+            help_text = "Pair saved.   B Box   N Next maze   R Retry   Esc Exit"
+        elif paused:
+            help_text = "Arrows Move   Tab Switch side   Shift+Arrows Preview   Space Resume both   Esc Exit"
+        else:
+            help_text = "Space Pause & take control   B Box   R Retry both   N Next maze   Esc Exit"
     screen.blit(font.render(help_text, True, secondary), (MARGIN, 506))
     pygame.display.flip()
 
@@ -212,7 +249,9 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=200)
     parser.add_argument("--control", choices=("silent", "neutral"), default="silent")
     parser.add_argument("--first", choices=("control", "hint"), default="control")
-    parser.add_argument("--box-gate", action="store_true", help="use a maze that requires pushing the box")
+    maze_options = parser.add_mutually_exclusive_group()
+    maze_options.add_argument("--box-gate", action="store_true", help="use a maze with a one-push box gate")
+    maze_options.add_argument("--box-puzzle", action="store_true", help="use a maze with a three-push box gate")
     parser.add_argument("--watch", action="store_true", help="watch both AIs move together")
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT, help="model used by both AIs")
     parser.add_argument("--step-ms", type=int, default=350, help="milliseconds between AI moves")
@@ -253,7 +292,7 @@ def main() -> None:
         clock = pygame.time.Clock()
         pair = Comparison(
             args.seed, args.max_steps, args.control, int(args.first == "hint"),
-            box_gate=args.box_gate, watch=args.watch,
+            box_gate=args.box_gate, watch=args.watch, hard_box=args.box_puzzle,
         )
         if planner is not None and (planner.codec.width, planner.codec.height) != (9, 9):
             parser.error("watch checkpoint dimensions must match the 9x9 comparison maze")
@@ -274,8 +313,9 @@ def main() -> None:
                     key = event.key
                     if args.watch and key == pygame.K_SPACE:
                         paused = not paused
+                        channel.stop()
                         next_move = pygame.time.get_ticks() + args.step_ms
-                    elif not args.watch and key == pygame.K_TAB:
+                    elif (paused or not args.watch) and key == pygame.K_TAB:
                         pair.active = 1 - pair.active
                         channel.stop()
                     elif key in (pygame.K_r, pygame.K_n, pygame.K_c, pygame.K_o, pygame.K_b):
@@ -286,15 +326,18 @@ def main() -> None:
                         if key == pygame.K_c:
                             control = "neutral" if control == "silent" else "silent"
                         first = 1 - pair.first if key == pygame.K_o else pair.first
-                        box_gate = not pair.box_gate if key == pygame.K_b else pair.box_gate
+                        maze_kind = pair.maze_kind
+                        if key == pygame.K_b:
+                            maze_kind = MAZE_KINDS[(MAZE_KINDS.index(maze_kind) + 1) % len(MAZE_KINDS)]
                         pair = Comparison(
-                            seed, pair.max_steps, control, first, box_gate=box_gate, watch=args.watch,
+                            seed, pair.max_steps, control, first,
+                            box_gate=maze_kind == "box_gate", watch=args.watch, hard_box=maze_kind == "box_puzzle",
                         )
                         saved = False
                         paused = False
                         next_move = pygame.time.get_ticks() + args.step_ms
                         channel.stop()
-                    elif not args.watch and key in ARROWS:
+                    elif (paused or not args.watch) and key in ARROWS:
                         preview = bool(event.mod & pygame.KMOD_SHIFT)
                         cue = pair.apply(ARROWS[key], preview=preview)
                         if cue is not None:

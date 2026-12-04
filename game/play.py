@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from functools import partial
 from pathlib import Path
 from secrets import randbits
 
@@ -21,10 +22,15 @@ WATCH_NEXT_MAZE_MS = 1500
 
 
 def main() -> None:
+    generators = {
+        "random-maze": generate_maze,
+        "random-box-maze": generate_box_maze,
+        "random-box-puzzle": partial(generate_box_maze, hard=True),
+    }
     parser = argparse.ArgumentParser(description=f"Play {APP_NAME}")
     parser.add_argument("--seed", type=int, help="replay a layout seed (default: 0 or a new random maze seed)")
     parser.add_argument(
-        "--layout", choices=(*CHALLENGE_LAYOUTS, "random-maze", "random-box-maze"),
+        "--layout", choices=(*CHALLENGE_LAYOUTS, *generators),
         help="select a fixed challenge or a procedurally generated maze",
     )
     parser.add_argument("--watch", action="store_true", help="watch the AI play automatically")
@@ -43,7 +49,6 @@ def main() -> None:
     )
     parser.add_argument("--music-rules", type=Path, help="JSON overrides for soundtrack rules")
     args = parser.parse_args()
-    generators = {"random-maze": generate_maze, "random-box-maze": generate_box_maze}
     maze_generator = generators.get(args.layout)
     if args.seed is not None and args.seed < 0:
         parser.error("--seed must be non-negative")
