@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 import numpy as np
 import pygame
 
 from experiments.audio_hints import MOVES, PRACTICE_MAZE, AudioHints, maze_orientations
+from experiments.learning_settings import LearningSettings, MenuExit
 from game import NeuralWorldEnv
 from game.layouts import generate_maze, maze_distances, parse_layout
 from game.objects import Coordinate
@@ -130,7 +131,7 @@ class AudioPractice:
 
 def draw_practice(
     screen: pygame.Surface, practice: AudioPractice, total: int,
-    title: pygame.font.Font, font: pygame.font.Font, *, paused: bool,
+    title: pygame.font.Font, font: pygame.font.Font, *, paused: bool, settings_available: bool = False,
 ) -> None:
     screen.fill("#101823")
     muted, text, accent = "#b7c6d9", "#edf2f9", "#71d9c6"
@@ -180,6 +181,8 @@ def draw_practice(
         footer = "Paused   Space Resume   R Start from zero   Esc Exit"
     else:
         footer = "Space Pause   R Start from zero   Esc Exit"
+    if settings_available:
+        footer = "F1 Settings   " + footer
     label(footer, (24, 504), color=muted)
     pygame.display.flip()
 
@@ -188,7 +191,8 @@ def run_practice(
     screen: pygame.Surface, channel: pygame.mixer.Channel, sounds: Mapping[Cue, pygame.mixer.Sound],
     waveforms: Mapping[Cue, np.ndarray], sample_rate: int, *,
     seed: int, swapped: bool, total: int, step_ms: int, maze_size: int = 5,
-) -> AudioHints | None:
+    edit_settings: Callable[[], LearningSettings | MenuExit] | None = None,
+) -> AudioHints | LearningSettings | None:
     practice = AudioPractice(waveforms, sample_rate, seed=seed, swapped=swapped, maze_size=maze_size)
     paused = False
     next_move = pygame.time.get_ticks() + step_ms
@@ -204,6 +208,15 @@ def run_practice(
                     continue
                 if event.key == pygame.K_ESCAPE:
                     return None
+                if event.key == pygame.K_F1 and edit_settings is not None:
+                    channel.stop()
+                    edited = edit_settings()
+                    if edited is MenuExit.QUIT:
+                        return None
+                    if isinstance(edited, LearningSettings):
+                        return edited
+                    next_move = pygame.time.get_ticks() + step_ms
+                    break
                 if event.key == pygame.K_RETURN and done:
                     return practice.audio
                 if event.key == pygame.K_r:
@@ -219,7 +232,7 @@ def run_practice(
             if not paused and not done and now >= next_move:
                 channel.play(sounds[practice.step(finish=practice.moves + 1 == total)])
                 next_move = now + step_ms
-            draw_practice(screen, practice, total, title, font, paused=paused)
+            draw_practice(screen, practice, total, title, font, paused=paused, settings_available=edit_settings is not None)
             clock.tick(30)
     finally:
         practice.env.close()

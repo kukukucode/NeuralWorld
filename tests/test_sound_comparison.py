@@ -219,3 +219,68 @@ def test_ai_watch_cli_allows_manual_moves_only_while_paused(
     assert result["conditions"]["model"]["manual_moves"] == 0
     assert result["conditions"]["model_with_hint"]["manual_moves"] == 1
     assert all(side["outcome"] == "step_limit" for side in result["conditions"].values())
+
+
+def test_learning_settings_apply_and_cancel_in_game(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
+    output = tmp_path / "settings_results.jsonl"
+    monkeypatch.setattr("sys.argv", [
+        "sound_comparison", "--watch", "--listen", "--from-scratch",
+        "--seed", "0", "--max-steps", "1", "--practice-moves", "1", "--step-ms", "10",
+        "--checkpoint", str(tmp_path / "missing.pt"), "--output", str(output),
+    ])
+    tick = 0
+    monkeypatch.setattr(pygame.time, "get_ticks", lambda: tick)
+
+    def key(k: int, mod: int = 0) -> pygame.event.Event:
+        return pygame.event.Event(pygame.KEYDOWN, key=k, mod=mod)
+
+    def scripted_frames():
+        nonlocal tick
+        enter = key(pygame.K_RETURN)
+        down = key(pygame.K_DOWN)
+        right = key(pygame.K_RIGHT)
+        fine_right = key(pygame.K_RIGHT, pygame.KMOD_SHIFT)
+        settings = key(pygame.K_F1)
+        # Click the map size button and set two practice moves.
+        yield [pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(668, 114)), down, down, fine_right, enter]
+        tick = 10
+        yield []
+        # Discard a change during practice. The first move still counts.
+        yield [settings]
+        yield [down, down, right, key(pygame.K_ESCAPE)]
+        tick = 20
+        yield []
+        yield [enter]
+        tick = 30
+        yield []
+
+        # Reconfigure from the comparison, then apply another edit after one practice move.
+        yield [settings]
+        yield [right, down, down, down, down, right, down, down, right, enter]
+        tick = 40
+        yield []
+        yield [settings]
+        yield [down, down, fine_right, enter]
+        for tick in (50, 60, 70):
+            yield []
+        yield [enter]
+        tick = 80
+        yield []
+        yield [pygame.event.Event(pygame.QUIT)]
+
+    frames = scripted_frames()
+    monkeypatch.setattr(pygame.event, "get", lambda: next(frames))
+    main()
+    first, second = (json.loads(line) for line in output.read_text(encoding="utf-8").splitlines())
+    assert (first["maze_size"], first["seed"], first["max_steps"]) == (25, 0, 1)
+    assert first["audio_learning"]["practice_moves"] == 2
+    assert first["audio_learning"]["swapped_tones"] is False
+    assert (second["maze_size"], second["seed"], second["max_steps"]) == (9, 1, 1)
+    assert second["audio_learning"]["practice_moves"] == 3
+    assert second["audio_learning"]["swapped_tones"] is True
+    assert second["audio_learning"]["held_out_goal_probability"][0] == 0.25
+    assert set(second["conditions"]) == {"explorer", "audio_learner"}

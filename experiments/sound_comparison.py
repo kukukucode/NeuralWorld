@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -14,6 +15,7 @@ import pygame
 
 from experiments.audio_hints import AudioHints
 from experiments.audio_practice import run_practice
+from experiments.learning_settings import MAZE_KINDS, MAZE_LABELS, LearningSettings, MazeKind, MenuExit, show_settings
 from game import Action, NeuralWorldEnv
 from game._version import APP_NAME
 from game.layouts import generate_box_maze, generate_maze, maze_distances, switch_maze
@@ -29,7 +31,6 @@ Condition = Literal[
     "silent", "neutral", "hint", "model", "model_with_hint", "model_with_audio", "audio_learner", "explorer",
     "explorer_with_hint",
 ]
-MazeKind = Literal["standard", "box_gate", "box_puzzle", "switch_maze"]
 MoveKey = tuple[Coordinate, Coordinate, Action]
 DEFAULT_OUTPUT = Path("artifacts/sound_comparison/results.jsonl")
 WATCH_OUTPUT = Path("artifacts/sound_comparison/ai_results.jsonl")
@@ -54,11 +55,6 @@ LABELS = {
     "explorer": "Explorer without audio",
     "explorer_with_hint": "Explorer + route hints",
 }
-MAZE_LABELS: dict[MazeKind, str] = {
-    "standard": "Standard maze", "box_gate": "Box gate", "box_puzzle": "Box puzzle (3 pushes)",
-    "switch_maze": "Box & switch",
-}
-MAZE_KINDS = tuple(MAZE_LABELS)
 
 
 @dataclass
@@ -108,7 +104,7 @@ class Comparison:
         self, seed: int, max_steps: int, control: Control, first: int, *,
         box_gate: bool = False, watch: bool = False, hard_box: bool = False,
         maze_kind: MazeKind | None = None, audio_hints: AudioHints | None = None,
-        maze_size: int = 9,
+        maze_size: int = 9, use_model: bool = True,
     ) -> None:
         self.seed = seed
         self.max_steps = max_steps
@@ -129,11 +125,11 @@ class Comparison:
             layout = generate_box_maze(seed, hard=self.maze_kind == "box_puzzle")
         conditions = (control, "hint")
         if watch:
-            baseline = "model" if maze_size == 9 else "explorer"
+            baseline = "model" if maze_size == 9 and use_model else "explorer"
             if audio_hints is None:
-                conditions = (baseline, "model_with_hint" if maze_size == 9 else "explorer_with_hint")
+                conditions = (baseline, "model_with_hint" if baseline == "model" else "explorer_with_hint")
             else:
-                right = "audio_learner" if maze_size != 9 or audio_hints.practice_scores else "model_with_audio"
+                right = "audio_learner" if baseline == "explorer" or audio_hints.practice_scores else "model_with_audio"
                 conditions = (baseline, right)
         self.trials = tuple(
             Trial(
@@ -246,7 +242,7 @@ class Comparison:
 
 def draw_comparison(
     screen: pygame.Surface, title_font: pygame.font.Font, font: pygame.font.Font,
-    pair: Comparison, *, saved: bool, paused: bool = False,
+    pair: Comparison, *, saved: bool, paused: bool = False, settings_available: bool = False,
 ) -> None:
     screen.fill("#101823")
     foreground = "#edf2f9"
@@ -300,8 +296,23 @@ def draw_comparison(
             help_text = "Space Pause & take control   B Box   R Retry both   N Next maze   Esc Exit"
     if pair.maze_size != 9:
         help_text = help_text.replace("B Box   ", "")
+    if settings_available:
+        help_text = "F1 Settings   " + help_text
     screen.blit(font.render(help_text, True, secondary), (MARGIN, 506))
     pygame.display.flip()
+
+
+def _load_planner(checkpoint: Path) -> RandomShootingPlanner:
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"checkpoint not found at {checkpoint}")
+
+    from models.state_mlp import load_checkpoint
+    from planning import RandomShootingPlanner
+
+    model, codec, _ = load_checkpoint(checkpoint)
+    if (codec.width, codec.height) != (9, 9):
+        raise ValueError("watch checkpoint dimensions must match the 9x9 comparison maze")
+    return RandomShootingPlanner(model, codec, horizon=1, candidates=len(Action))
 
 
 def main() -> None:
@@ -340,15 +351,21 @@ def main() -> None:
     if args.watch and (args.control != "silent" or args.first != "control"):
         parser.error("--control and --first apply to human trials")
     output = args.output or (WATCH_OUTPUT if args.watch else DEFAULT_OUTPUT)
+    maze_kind: MazeKind = "standard"
+    if args.box_gate:
+        maze_kind = "box_gate"
+    elif args.box_puzzle:
+        maze_kind = "box_puzzle"
+    elif args.switch_maze:
+        maze_kind = "switch_maze"
+    settings = LearningSettings(
+        args.maze_size, maze_kind, practice_moves, args.step_ms, args.seed, max_steps, args.swap_tones,
+    )
 
     planner = None
-    if args.watch and not large:
-        from models.state_mlp import load_checkpoint
-        from planning import RandomShootingPlanner
-
+    if args.watch and not large and not args.from_scratch:
         try:
-            model, codec, _ = load_checkpoint(args.checkpoint)
-            planner = RandomShootingPlanner(model, codec, horizon=1, candidates=len(Action))
+            planner = _load_planner(args.checkpoint)
         except FileNotFoundError as exc:
             parser.error(f"{exc}. Train a model with python -m experiments.one_step for --watch.")
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
@@ -361,41 +378,82 @@ def main() -> None:
         if audio is None or audio[1] != -16:
             parser.error("the comparison requires an available 16-bit audio output")
         sample_rate, _, channels = audio
-        waveforms = {cue: cue_pcm(cue, sample_rate, channels) for cue in PITCHES}
-        if args.swap_tones:
-            waveforms["closer"], waveforms["farther"] = waveforms["farther"], waveforms["closer"]
-        sounds = {cue: pygame.sndarray.make_sound(pcm) for cue, pcm in waveforms.items()}
         channel = pygame.mixer.Channel(0)
         screen = pygame.display.set_mode((WIDTH, HEIGHT))
-        audio_hints = None
-        if args.from_scratch:
-            pygame.display.set_caption(f"{APP_NAME} | Audio Learning")
-            audio_hints = run_practice(
-                screen, channel, sounds, waveforms, sample_rate, seed=args.seed, swapped=args.swap_tones,
-                total=practice_moves, step_ms=args.step_ms, maze_size=25 if large else 5,
+        waveforms = {cue: cue_pcm(cue, sample_rate, channels) for cue in PITCHES}
+        sounds = {cue: pygame.sndarray.make_sound(pcm) for cue, pcm in waveforms.items()}
+        comparison_caption = f"{APP_NAME} | Sound Hint Comparison"
+        learning_caption = f"{APP_NAME} | Audio Learning"
+        learning_planner = None
+        tried_learning_checkpoint = False
+
+        def trial_audio(swapped: bool) -> tuple[dict[Cue, np.ndarray], dict[Cue, pygame.mixer.Sound]]:
+            if not swapped:
+                return waveforms, sounds
+            return (
+                waveforms | {"closer": waveforms["farther"], "farther": waveforms["closer"]},
+                sounds | {"closer": sounds["farther"], "farther": sounds["closer"]},
             )
-            if audio_hints is None:
-                return
+
+        def start_learning(selected: LearningSettings) -> LearningSettings | None:
+            nonlocal planner, audio_hints, active_sounds, learning_planner, tried_learning_checkpoint
+            pygame.display.set_caption(learning_caption)
+            while True:
+                practice_waveforms, active_sounds = trial_audio(selected.swap_tones)
+                result = run_practice(
+                    screen, channel, active_sounds, practice_waveforms, sample_rate,
+                    seed=selected.seed, swapped=selected.swap_tones, total=selected.practice_moves,
+                    step_ms=selected.step_ms, maze_size=25 if selected.maze_size == 25 else 5,
+                    edit_settings=lambda: show_settings(screen, selected),
+                )
+                if isinstance(result, LearningSettings):
+                    selected = result
+                    continue
+                if result is None:
+                    return None
+                audio_hints = result
+                break
             channel.stop()
+            if selected.maze_size == 9 and not tried_learning_checkpoint:
+                tried_learning_checkpoint = True
+                try:
+                    learning_planner = _load_planner(args.checkpoint)
+                except (OSError, TypeError, ValueError, RuntimeError) as exc:
+                    print(f"Using a baseline explorer: {exc}", file=sys.stderr)
+            planner = learning_planner if selected.maze_size == 9 else None
+            pygame.display.set_caption(comparison_caption)
+            return selected
+
+        audio_hints = None
+        active_sounds = sounds
+        if args.from_scratch:
+            pygame.display.set_caption(learning_caption)
+            selected = show_settings(screen, settings)
+            if not isinstance(selected, LearningSettings):
+                return
+            learned = start_learning(selected)
+            if learned is None:
+                return
+            settings = learned
         elif args.listen:
-            audio_hints = AudioHints(waveforms, sample_rate, swapped=args.swap_tones)
+            practice_waveforms, active_sounds = trial_audio(settings.swap_tones)
+            audio_hints = AudioHints(practice_waveforms, sample_rate, swapped=settings.swap_tones)
             print(f"Learned sound rewards from {audio_hints.listener.training_moves} practice moves")
-        pygame.display.set_caption(f"{APP_NAME} | Sound Hint Comparison")
+        pygame.display.set_caption(comparison_caption)
         title_font = pygame.font.Font(None, 38)
         font = pygame.font.Font(None, 21)
         clock = pygame.time.Clock()
-        pair = Comparison(
-            args.seed, max_steps, args.control, int(args.first == "hint"),
-            box_gate=args.box_gate, watch=args.watch, hard_box=args.box_puzzle,
-            maze_kind="switch_maze" if args.switch_maze else None,
-            audio_hints=audio_hints,
-            maze_size=args.maze_size,
-        )
-        if planner is not None and (planner.codec.width, planner.codec.height) != (9, 9):
-            parser.error("watch checkpoint dimensions must match the 9x9 comparison maze")
+
+        def new_pair(config: LearningSettings, control: Control, first: int) -> Comparison:
+            return Comparison(
+                config.seed, config.max_steps, control, first, watch=args.watch, maze_kind=config.maze_kind,
+                audio_hints=audio_hints, maze_size=config.maze_size, use_model=planner is not None,
+            )
+
+        pair = new_pair(settings, args.control, int(args.first == "hint"))
         saved = False
         paused = False
-        next_move = pygame.time.get_ticks() + args.step_ms
+        next_move = pygame.time.get_ticks() + settings.step_ms
         output.parent.mkdir(parents=True, exist_ok=True)
         with output.open("a", encoding="utf-8") as log:
             print(f"Completed pairs will be saved to {output}")
@@ -408,17 +466,32 @@ def main() -> None:
                     if event.type != pygame.KEYDOWN:
                         continue
                     key = event.key
-                    if args.watch and key == pygame.K_SPACE:
+                    if args.from_scratch and key == pygame.K_F1:
+                        channel.stop()
+                        selected = show_settings(screen, settings)
+                        if selected is MenuExit.QUIT:
+                            return
+                        if isinstance(selected, LearningSettings):
+                            learned = start_learning(selected)
+                            if learned is None:
+                                return
+                            settings = learned
+                            pair = new_pair(settings, pair.control, pair.first)
+                            saved = False
+                            paused = False
+                        next_move = pygame.time.get_ticks() + settings.step_ms
+                        break
+                    elif args.watch and key == pygame.K_SPACE:
                         paused = not paused
                         channel.stop()
-                        next_move = pygame.time.get_ticks() + args.step_ms
+                        next_move = pygame.time.get_ticks() + settings.step_ms
                     elif (paused or not args.watch) and key == pygame.K_TAB:
                         pair.active = 1 - pair.active
                         channel.stop()
                     elif key in (pygame.K_r, pygame.K_n, pygame.K_c, pygame.K_o, pygame.K_b):
                         if args.watch and key in (pygame.K_c, pygame.K_o):
                             continue
-                        if large and key == pygame.K_b:
+                        if settings.maze_size == 25 and key == pygame.K_b:
                             continue
                         seed = pair.seed + int(key == pygame.K_n)
                         control = pair.control
@@ -428,26 +501,24 @@ def main() -> None:
                         maze_kind = pair.maze_kind
                         if key == pygame.K_b:
                             maze_kind = MAZE_KINDS[(MAZE_KINDS.index(maze_kind) + 1) % len(MAZE_KINDS)]
-                        pair = Comparison(
-                            seed, pair.max_steps, control, first,
-                            watch=args.watch, maze_kind=maze_kind, audio_hints=audio_hints, maze_size=args.maze_size,
-                        )
+                        settings = replace(settings, seed=seed, maze_kind=maze_kind)
+                        pair = new_pair(settings, control, first)
                         saved = False
                         paused = False
-                        next_move = pygame.time.get_ticks() + args.step_ms
+                        next_move = pygame.time.get_ticks() + settings.step_ms
                         channel.stop()
                     elif (paused or not args.watch) and key in ARROWS:
                         preview = bool(event.mod & pygame.KMOD_SHIFT)
                         cue = pair.apply(ARROWS[key], preview=preview)
                         if cue is not None:
-                            channel.play(sounds[cue])
+                            channel.play(active_sounds[cue])
                 if pair.watch and not paused and not saved:
                     now = pygame.time.get_ticks()
                     if now >= next_move:
                         cue = pair.advance_ai(planner)
                         if cue is not None:
-                            channel.play(sounds[cue])
-                        next_move = now + args.step_ms
+                            channel.play(active_sounds[cue])
+                        next_move = now + settings.step_ms
                 if not saved:
                     result = pair.result()
                     if result is not None:
@@ -456,7 +527,10 @@ def main() -> None:
                         log.write(json.dumps(result) + "\n")
                         log.flush()
                         saved = True
-                draw_comparison(screen, title_font, font, pair, saved=saved, paused=paused)
+                draw_comparison(
+                    screen, title_font, font, pair, saved=saved, paused=paused,
+                    settings_available=args.from_scratch,
+                )
                 clock.tick(30)
     finally:
         pygame.quit()
