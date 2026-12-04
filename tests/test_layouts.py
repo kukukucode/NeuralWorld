@@ -5,7 +5,7 @@ from collections import deque
 import pytest
 
 from game import Action, NeuralWorldEnv
-from game.layouts import CHALLENGE_LAYOUTS, generate_box_maze, generate_maze, maze_distances, parse_layout
+from game.layouts import CHALLENGE_LAYOUTS, generate_box_maze, generate_maze, maze_distances, parse_layout, switch_maze
 from game.objects import ACTION_DELTAS, GameState
 from game.physics import apply_action, shortest_solution_steps
 
@@ -106,4 +106,20 @@ def test_box_puzzle_moves_the_box_back_and_requires_three_pushes() -> None:
     for seed in range(30):
         state, _, _ = parse_layout(generate_box_maze(seed, hard=True))
         assert _minimum_pushes(state) == 3, f"seed {seed}"
+
+
+def test_switch_and_door_must_appear_as_a_pair() -> None:
+    with pytest.raises(ValueError, match="one switch"):
+        parse_layout(("#####", "#PBS#", "#..G#", "#####"))
+
+
+def test_switch_mazes_require_box_movement_on_both_axes() -> None:
+    assert len({switch_maze(seed) for seed in range(16)}) == 16
+    for seed in range(16):
+        state, width, height = parse_layout(switch_maze(seed))
+        assert (width, height) == (9, 9)
+        assert state.switch is not None and state.door is not None
+        assert all(box != switch for box, switch in zip(state.box, state.switch))
+        assert state.player not in maze_distances(state)
+        assert shortest_solution_steps(state) in (24, 28)
 

@@ -5,6 +5,7 @@ import pytest
 from gymnasium.utils.env_checker import check_env
 
 from game import Action, NeuralWorldEnv
+from game.layouts import switch_maze
 
 
 def assert_observations_equal(left: dict[str, object], right: dict[str, object]) -> None:
@@ -111,4 +112,37 @@ def test_rgb_array_render_is_headless_and_deterministic() -> None:
     assert first.shape == (144, 144, 3)
     assert first.dtype == np.uint8
     np.testing.assert_array_equal(first, second)
+
+def test_box_switch_opens_and_closes_the_door_and_updates_observation() -> None:
+    env = NeuralWorldEnv(layout=("#######", "#P.BSD#", "#G....#", "#######"))
+    observation, _ = env.reset()
+    assert observation["walls"][1, 5] == 1
+    env.step(Action.RIGHT)
+    observation, _, _, _, info = env.step(Action.RIGHT)
+    assert info["pushed"] and env.state.door_open
+    assert observation["walls"][1, 5] == 0
+    # Pushing straight ahead would move the crate into the door as it closes.
+    _, _, _, _, info = env.step(Action.RIGHT)
+    assert info["collided"] and env.state.door_open
+    for action in (Action.DOWN, Action.RIGHT, Action.RIGHT, Action.UP):
+        env.step(action)
+    assert env.state.player == env.state.door
+    observation, _, _, _, info = env.step(Action.LEFT)
+    assert info["pushed"] and not env.state.door_open
+    assert observation["walls"][1, 5] == 1
+    assert env.observation_space.contains(observation)
+    env.close()
+
+
+def test_switch_maze_can_be_solved_with_box_parked_on_switch() -> None:
+    env = NeuralWorldEnv(layout=switch_maze(0), render_mode="rgb_array")
+    env.reset()
+    actions = {"U": Action.UP, "D": Action.DOWN, "L": Action.LEFT, "R": Action.RIGHT}
+    for key in "DDRLUURRDDDLDRDRRURRUUUU":
+        _, _, terminated, _, info = env.step(actions[key])
+        assert not info["collided"]
+    assert terminated and env.state.door_open
+    assert env.state.box == env.state.switch
+    assert env.render().shape == (288, 288, 3)
+    env.close()
 
