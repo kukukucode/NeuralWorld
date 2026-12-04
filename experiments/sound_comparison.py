@@ -13,6 +13,7 @@ import numpy as np
 import pygame
 
 from experiments.audio_hints import AudioHints
+from experiments.audio_practice import run_practice
 from game import Action, NeuralWorldEnv
 from game._version import APP_NAME
 from game.layouts import generate_box_maze, generate_maze, switch_maze
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
     from planning import RandomShootingPlanner
 
 Control = Literal["silent", "neutral"]
-Condition = Literal["silent", "neutral", "hint", "model", "model_with_hint", "model_with_audio"]
+Condition = Literal["silent", "neutral", "hint", "model", "model_with_hint", "model_with_audio", "audio_learner"]
 MazeKind = Literal["standard", "box_gate", "box_puzzle", "switch_maze"]
 MoveKey = tuple[Coordinate, Coordinate, Action]
 DEFAULT_OUTPUT = Path("artifacts/sound_comparison/results.jsonl")
@@ -46,6 +47,7 @@ LABELS = {
     "silent": "Silent control", "neutral": "Neutral tone control", "hint": "Directional hints",
     "model": "Model only", "model_with_hint": "Model + route hints",
     "model_with_audio": "Model + learned sounds",
+    "audio_learner": "Learner from sound",
 }
 MAZE_LABELS: dict[MazeKind, str] = {
     "standard": "Standard maze", "box_gate": "Box gate", "box_puzzle": "Box puzzle (3 pushes)",
@@ -118,7 +120,10 @@ class Comparison:
             layout = generate_box_maze(seed, hard=self.maze_kind == "box_puzzle")
         conditions = (control, "hint")
         if watch:
-            conditions = ("model", "model_with_audio" if audio_hints is not None else "model_with_hint")
+            if audio_hints is None:
+                conditions = ("model", "model_with_hint")
+            else:
+                conditions = ("model", "audio_learner" if audio_hints.practice_scores else "model_with_audio")
         self.trials = tuple(
             Trial(
                 NeuralWorldEnv(
@@ -162,12 +167,15 @@ class Comparison:
             env = trial.env
             observation = env.state.observation(width=env.width, height=env.height)
             cues = None
-            if trial.condition == "model_with_audio":
+            if trial.condition in ("model_with_audio", "audio_learner"):
                 assert self.audio_hints is not None
                 options, cues = self.audio_hints.preferred_actions(env.state)
             else:
                 options = trial.exploration_actions()
-            action = planner.select_action(observation, rng, first_actions=options)
+            if trial.condition == "audio_learner":
+                action = options[int(rng.integers(len(options)))]
+            else:
+                action = planner.select_action(observation, rng, first_actions=options)
             if cues is not None:
                 cue = cues[action]
             elif trial.condition == "model_with_hint":
@@ -212,6 +220,7 @@ class Comparison:
                 result["audio_learning"] = {
                     "practice_moves": self.audio_hints.listener.training_moves,
                     "swapped_tones": self.audio_hints.swapped,
+                    "held_out_goal_probability": self.audio_hints.practice_scores,
                 }
         else:
             result.update(order=self.order, interleaved=self.interleaved)
@@ -229,6 +238,8 @@ def draw_comparison(
     screen.blit(title_font.render(title, True, foreground), (MARGIN, 16))
     maze = MAZE_LABELS[pair.maze_kind]
     subtitle = f"{maze}    Seed {pair.seed}    Shortest {pair.best}    Limit {pair.max_steps}"
+    if pair.audio_hints is not None and pair.audio_hints.practice_scores:
+        subtitle += f"    Audio score {pair.audio_hints.practice_scores[-1]:.0%}"
     screen.blit(font.render(subtitle, True, secondary), (MARGIN, 53))
     if pair.maze_kind == "switch_maze":
         instruction = "Park the orange box on the purple switch to open the door."
@@ -285,15 +296,19 @@ def main() -> None:
     maze_options.add_argument("--switch-maze", action="store_true", help="park the box on a switch to open the door")
     parser.add_argument("--watch", action="store_true", help="watch both AIs move together")
     parser.add_argument("--listen", action="store_true", help="let the right AI choose from sounds learned in practice")
+    parser.add_argument("--from-scratch", action="store_true", help="show the right AI learn from an empty memory")
+    parser.add_argument("--practice-moves", type=int, default=32, help="number of visible practice moves")
     parser.add_argument("--swap-tones", action="store_true", help="swap the major and minor signals before learning")
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT, help="model used by both AIs")
     parser.add_argument("--step-ms", type=int, default=350, help="milliseconds between AI moves")
     parser.add_argument("--output", type=Path, help="JSONL path for completed pairs")
     args = parser.parse_args()
-    if args.seed < 0 or args.max_steps < 1 or args.step_ms < 1:
-        parser.error("--seed must be non-negative, and --max-steps and --step-ms must be positive")
+    if args.seed < 0 or min(args.max_steps, args.step_ms, args.practice_moves) < 1:
+        parser.error("--seed must be non-negative and step limits, timing and practice moves must be positive")
     if args.listen and not args.watch:
         parser.error("--listen requires --watch")
+    if args.from_scratch and not args.listen:
+        parser.error("--from-scratch requires --watch --listen")
     if args.swap_tones and not args.listen:
         parser.error("--swap-tones requires --listen")
     if args.watch and (args.control != "silent" or args.first != "control"):
@@ -323,13 +338,22 @@ def main() -> None:
         waveforms = {cue: cue_pcm(cue, sample_rate, channels) for cue in PITCHES}
         if args.swap_tones:
             waveforms["closer"], waveforms["farther"] = waveforms["farther"], waveforms["closer"]
-        audio_hints = None
-        if args.listen:
-            audio_hints = AudioHints(waveforms, sample_rate, swapped=args.swap_tones)
-            print(f"Learned sound rewards from {audio_hints.listener.training_moves} practice moves")
         sounds = {cue: pygame.sndarray.make_sound(pcm) for cue, pcm in waveforms.items()}
         channel = pygame.mixer.Channel(0)
         screen = pygame.display.set_mode((WIDTH, HEIGHT))
+        audio_hints = None
+        if args.from_scratch:
+            pygame.display.set_caption(f"{APP_NAME} | Audio Learning")
+            audio_hints = run_practice(
+                screen, channel, sounds, waveforms, sample_rate, seed=args.seed, swapped=args.swap_tones,
+                total=args.practice_moves, step_ms=args.step_ms,
+            )
+            if audio_hints is None:
+                return
+            channel.stop()
+        elif args.listen:
+            audio_hints = AudioHints(waveforms, sample_rate, swapped=args.swap_tones)
+            print(f"Learned sound rewards from {audio_hints.listener.training_moves} practice moves")
         pygame.display.set_caption(f"{APP_NAME} | Sound Hint Comparison")
         title_font = pygame.font.Font(None, 38)
         font = pygame.font.Font(None, 21)

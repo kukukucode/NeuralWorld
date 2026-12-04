@@ -34,14 +34,29 @@ class AudioRewardMemory:
         total, count = self.experiences.get(pattern, (0.0, 0))
         self.experiences[pattern] = (total + reward, count + 1)
 
-    def preferred_indices(self, previews: Sequence[np.ndarray]) -> tuple[int, ...]:
+    def _values(self, previews: Sequence[np.ndarray], *, prior_count: int = 0) -> np.ndarray:
         if not self.experiences:
-            return tuple(range(len(previews)))
+            return np.zeros(len(previews))
         known = np.asarray(tuple(self.experiences))
-        rewards = np.asarray([total / count for total, count in self.experiences.values()])
+        rewards = np.asarray([total / (count + prior_count) for total, count in self.experiences.values()])
         values = []
         for pcm in previews:
             distance = np.square(known - self._pattern(pcm)).sum(axis=1)
-            values.append(rewards[distance.argmin()])
+            closest = distance.argmin()
+            value = rewards[closest]
+            if prior_count:
+                # During exploration, unfamiliar sounds carry less evidence than a close match.
+                value *= np.exp(-distance[closest] / (2 * (1 / 24) ** 2))
+            values.append(value)
+        return np.asarray(values)
+
+    def preferred_indices(self, previews: Sequence[np.ndarray]) -> tuple[int, ...]:
+        values = self._values(previews)
         best = max(values)
         return tuple(index for index, value in enumerate(values) if value == best)
+
+    def practice_probabilities(self, previews: Sequence[np.ndarray]) -> np.ndarray:
+        """Sample moves using reward estimates that grow more confident with experience."""
+        values = self._values(previews, prior_count=4)
+        weights = np.exp((values - values.max()) / 0.20)
+        return weights / weights.sum()
