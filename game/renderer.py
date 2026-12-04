@@ -15,6 +15,9 @@ WALL = np.asarray((83, 101, 130), dtype=np.uint8)
 GOAL = np.asarray((67, 201, 123), dtype=np.uint8)
 BOX = np.asarray((244, 162, 76), dtype=np.uint8)
 PLAYER = np.asarray((87, 166, 255), dtype=np.uint8)
+SWITCH = np.asarray((183, 141, 247), dtype=np.uint8)
+DOOR_CLOSED = np.asarray((155, 105, 214), dtype=np.uint8)
+DOOR_OPEN = np.asarray((92, 223, 188), dtype=np.uint8)
 
 
 def render_rgb(
@@ -37,6 +40,13 @@ def render_rgb(
         frame[y * tile_size : y * tile_size + 1, :] = GRID
     for wall in state.walls:
         fill_tile(wall, WALL, 1)
+    if state.switch is not None:
+        fill_tile(state.switch, DOOR_OPEN if state.door_open else SWITCH, 2)
+        fill_tile(state.switch, BACKGROUND, max(4, tile_size // 5))
+    if state.door is not None:
+        fill_tile(state.door, DOOR_OPEN if state.door_open else DOOR_CLOSED, 2)
+        if state.door_open:
+            fill_tile(state.door, BACKGROUND, max(4, tile_size // 5))
     fill_tile(state.goal, GOAL, max(3, tile_size // 5))
     fill_tile(state.box, BOX, max(2, tile_size // 8))
     fill_tile(state.player, PLAYER, max(3, tile_size // 6))

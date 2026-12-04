@@ -7,7 +7,7 @@ import pytest
 from data.dataset import StateCodec
 from experiments.sound_comparison import Comparison, main
 from game import Action
-from game.layouts import maze_distances, parse_layout
+from game.layouts import maze_distances, parse_layout, switch_maze
 from game.physics import apply_action, shortest_solution_steps
 from models.state_mlp import StateMLP, TrainingConfig, save_checkpoint
 from music.direction_cues import PITCHES, Cue, cue_for_action, cue_pcm
@@ -47,6 +47,16 @@ def test_box_gate_hint_rewards_a_push_that_opens_the_route() -> None:
     pair.apply(Action.DOWN, preview=False)
     assert trial.pushes == 1
     assert shortest_solution_steps(trial.env.state) == before - 1
+
+
+def test_switch_hint_warns_when_a_legal_push_can_make_the_maze_unsolvable() -> None:
+    state, _, _ = parse_layout(switch_maze(0))
+    for action in (Action.RIGHT, Action.RIGHT, Action.DOWN, Action.DOWN):
+        state = apply_action(state, action).state
+    assert shortest_solution_steps(state) is not None
+    wrong_push = apply_action(state, Action.LEFT)
+    assert wrong_push.pushed and shortest_solution_steps(wrong_push.state) is None
+    assert cue_for_action(state, Action.LEFT) == "blocked"
 
 
 def test_trial_order_records_actual_input_and_detects_interleaving() -> None:
@@ -160,7 +170,7 @@ def test_ai_watch_cli_allows_manual_moves_only_while_paused(
     )
     output = tmp_path / "ai_results.jsonl"
     monkeypatch.setattr("sys.argv", [
-        "sound_comparison", "--watch", "--box-puzzle", "--max-steps", "3", "--step-ms", "350",
+        "sound_comparison", "--watch", "--switch-maze", "--max-steps", "3", "--step-ms", "350",
         "--checkpoint", str(checkpoint), "--output", str(output),
     ])
     step_pairs: list[tuple[int, int]] = []
@@ -202,7 +212,7 @@ def test_ai_watch_cli_allows_manual_moves_only_while_paused(
     main()
     result = json.loads(output.read_text(encoding="utf-8"))
     assert result["mode"] == "mixed_watch"
-    assert result["maze"] == "box_puzzle"
+    assert result["maze"] == "switch_maze"
     assert result["checkpoint"] == str(checkpoint)
     assert "order" not in result
     assert set(result["conditions"]) == {"model", "model_with_hint"}

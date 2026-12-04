@@ -12,7 +12,7 @@ import numpy as np
 
 from game._version import APP_NAME
 from game.env import NeuralWorldEnv
-from game.layouts import CHALLENGE_LAYOUTS, generate_box_maze, generate_maze
+from game.layouts import CHALLENGE_LAYOUTS, generate_box_maze, generate_maze, switch_maze
 from game.objects import Action
 from game.physics import shortest_solution_steps
 
@@ -26,6 +26,7 @@ def main() -> None:
         "random-maze": generate_maze,
         "random-box-maze": generate_box_maze,
         "random-box-puzzle": partial(generate_box_maze, hard=True),
+        "switch-maze": switch_maze,
     }
     parser = argparse.ArgumentParser(description=f"Play {APP_NAME}")
     parser.add_argument("--seed", type=int, help="replay a layout seed (default: 0 or a new random maze seed)")
@@ -108,6 +109,8 @@ def main() -> None:
             seed = randbits(32)
         layout = maze_generator(seed)
         print(f"Maze seed: {seed}")
+        if args.layout == "switch-maze":
+            print("Park the orange box on the purple switch to open the door.")
     else:
         seed = 0 if seed is None else seed
         layout = CHALLENGE_LAYOUTS.get(args.layout)

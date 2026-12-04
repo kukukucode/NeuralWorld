@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from game.objects import ACTION_DELTAS, Action, GameState
 
@@ -25,39 +25,21 @@ def _add(left: tuple[int, int], right: tuple[int, int]) -> tuple[int, int]:
 
 def apply_action(state: GameState, action: Action) -> MovementResult:
     """Apply an action without randomness or side effects."""
-
+    step_count = state.step_count + 1
     if action is Action.NOOP:
-        return MovementResult(
-            state=GameState(state.player, state.box, state.goal, state.walls, state.step_count + 1),
-            moved=False,
-            pushed=False,
-            collided=False,
-        )
-
-    destination = _add(state.player, ACTION_DELTAS[action])
-    if destination in state.walls:
-        return MovementResult(
-            state=GameState(state.player, state.box, state.goal, state.walls, state.step_count + 1),
-            moved=False,
-            pushed=False,
-            collided=True,
-        )
-
-    next_box = state.box
+        return MovementResult(replace(state, step_count=step_count), moved=False, pushed=False, collided=False)
+    delta = ACTION_DELTAS[action]
+    destination = _add(state.player, delta)
     pushed = destination == state.box
-    if pushed:
-        box_destination = _add(state.box, ACTION_DELTAS[action])
-        if box_destination in state.walls:
-            return MovementResult(
-                state=GameState(state.player, state.box, state.goal, state.walls, state.step_count + 1),
-                moved=False,
-                pushed=False,
-                collided=True,
-            )
-        next_box = box_destination
+    next_box = _add(state.box, delta) if pushed else state.box
+    walls = state.blocking_walls
+    # Moving the box off the switch closes the door during the push.
+    box_blocked = pushed and (next_box in walls or next_box == state.door)
+    if destination in walls or box_blocked:
+        return MovementResult(replace(state, step_count=step_count), moved=False, pushed=False, collided=True)
 
     return MovementResult(
-        state=GameState(destination, next_box, state.goal, state.walls, state.step_count + 1),
+        state=replace(state, player=destination, box=next_box, step_count=step_count),
         moved=True,
         pushed=pushed,
         collided=False,

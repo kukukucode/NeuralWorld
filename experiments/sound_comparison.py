@@ -14,7 +14,7 @@ import pygame
 
 from game import Action, NeuralWorldEnv
 from game._version import APP_NAME
-from game.layouts import generate_box_maze, generate_maze
+from game.layouts import generate_box_maze, generate_maze, switch_maze
 from game.objects import Coordinate
 from game.physics import shortest_solution_steps
 from music.direction_cues import PITCHES, Cue, cue_for_action, cue_pcm
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 Control = Literal["silent", "neutral"]
 Condition = Literal["silent", "neutral", "hint", "model", "model_with_hint"]
-MazeKind = Literal["standard", "box_gate", "box_puzzle"]
+MazeKind = Literal["standard", "box_gate", "box_puzzle", "switch_maze"]
 MoveKey = tuple[Coordinate, Coordinate, Action]
 DEFAULT_OUTPUT = Path("artifacts/sound_comparison/results.jsonl")
 WATCH_OUTPUT = Path("artifacts/sound_comparison/ai_results.jsonl")
@@ -47,6 +47,7 @@ LABELS = {
 }
 MAZE_LABELS: dict[MazeKind, str] = {
     "standard": "Standard maze", "box_gate": "Box gate", "box_puzzle": "Box puzzle (3 pushes)",
+    "switch_maze": "Box & switch",
 }
 MAZE_KINDS = tuple(MAZE_LABELS)
 
@@ -97,15 +98,21 @@ class Comparison:
     def __init__(
         self, seed: int, max_steps: int, control: Control, first: int, *,
         box_gate: bool = False, watch: bool = False, hard_box: bool = False,
+        maze_kind: MazeKind | None = None,
     ) -> None:
         self.seed = seed
         self.max_steps = max_steps
         self.control = control
         self.first = first
         self.active = first
-        self.maze_kind: MazeKind = "box_puzzle" if hard_box else "box_gate" if box_gate else "standard"
+        self.maze_kind: MazeKind = maze_kind or ("box_puzzle" if hard_box else "box_gate" if box_gate else "standard")
         self.watch = watch
-        layout = generate_maze(seed) if self.maze_kind == "standard" else generate_box_maze(seed, hard=hard_box)
+        if self.maze_kind == "switch_maze":
+            layout = switch_maze(seed)
+        elif self.maze_kind == "standard":
+            layout = generate_maze(seed)
+        else:
+            layout = generate_box_maze(seed, hard=self.maze_kind == "box_puzzle")
         conditions = ("model", "model_with_hint") if watch else (control, "hint")
         self.trials = tuple(
             Trial(
@@ -205,6 +212,9 @@ def draw_comparison(
     maze = MAZE_LABELS[pair.maze_kind]
     subtitle = f"{maze}    Seed {pair.seed}    Shortest {pair.best}    Limit {pair.max_steps}"
     screen.blit(font.render(subtitle, True, secondary), (MARGIN, 53))
+    if pair.maze_kind == "switch_maze":
+        instruction = "Park the orange box on the purple switch to open the door."
+        screen.blit(font.render(instruction, True, secondary), (MARGIN, 72))
     for index, trial in enumerate(pair.trials):
         x = MARGIN + index * (BOARD_SIZE + GAP)
         active = index == pair.active
@@ -227,6 +237,8 @@ def draw_comparison(
             counts = f"Steps {trial.steps}   Hits {trial.collisions}   Pushes {trial.pushes}"
         else:
             status = status or ("Active" if active else "Waiting")
+        if trial.env.state.door is not None:
+            status += "   Door open" if trial.env.state.door_open else "   Door closed"
         screen.blit(font.render(counts, True, foreground), (x, 452))
         screen.blit(font.render(status, True, border if active else secondary), (x, 477))
     help_text = "Arrows Move   Shift+Arrows Preview   Tab Switch   B Box   C Control   O First   R Retry   N New"
@@ -252,6 +264,7 @@ def main() -> None:
     maze_options = parser.add_mutually_exclusive_group()
     maze_options.add_argument("--box-gate", action="store_true", help="use a maze with a one-push box gate")
     maze_options.add_argument("--box-puzzle", action="store_true", help="use a maze with a three-push box gate")
+    maze_options.add_argument("--switch-maze", action="store_true", help="park the box on a switch to open the door")
     parser.add_argument("--watch", action="store_true", help="watch both AIs move together")
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT, help="model used by both AIs")
     parser.add_argument("--step-ms", type=int, default=350, help="milliseconds between AI moves")
@@ -293,6 +306,7 @@ def main() -> None:
         pair = Comparison(
             args.seed, args.max_steps, args.control, int(args.first == "hint"),
             box_gate=args.box_gate, watch=args.watch, hard_box=args.box_puzzle,
+            maze_kind="switch_maze" if args.switch_maze else None,
         )
         if planner is not None and (planner.codec.width, planner.codec.height) != (9, 9):
             parser.error("watch checkpoint dimensions must match the 9x9 comparison maze")
@@ -330,8 +344,7 @@ def main() -> None:
                         if key == pygame.K_b:
                             maze_kind = MAZE_KINDS[(MAZE_KINDS.index(maze_kind) + 1) % len(MAZE_KINDS)]
                         pair = Comparison(
-                            seed, pair.max_steps, control, first,
-                            box_gate=maze_kind == "box_gate", watch=args.watch, hard_box=maze_kind == "box_puzzle",
+                            seed, pair.max_steps, control, first, watch=args.watch, maze_kind=maze_kind,
                         )
                         saved = False
                         paused = False

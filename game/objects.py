@@ -38,12 +38,24 @@ class GameState:
     goal: Coordinate
     walls: frozenset[Coordinate]
     step_count: int = 0
+    switch: Coordinate | None = None
+    door: Coordinate | None = None
+
+    @property
+    def door_open(self) -> bool:
+        return self.switch is not None and self.box == self.switch
+
+    @property
+    def blocking_walls(self) -> frozenset[Coordinate]:
+        if self.door is not None and not self.door_open:
+            return self.walls | {self.door}
+        return self.walls
 
     def observation(self, *, width: int, height: int) -> dict[str, object]:
         """Convert this state to values accepted by the Gymnasium space."""
 
         wall_grid = np.zeros((height, width), dtype=np.int8)
-        for x, y in self.walls:
+        for x, y in self.blocking_walls:
             wall_grid[y, x] = 1
         return {
             "player": np.asarray(self.player, dtype=np.int32),

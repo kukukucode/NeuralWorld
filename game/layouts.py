@@ -71,6 +71,43 @@ CHALLENGE_LAYOUTS: dict[str, tuple[str, ...]] = {
 }
 
 
+_SWITCH_MAZES = (
+    (
+        "#########",
+        "#P....#G#",
+        "#.#...#.#",
+        "#.B...#.#",
+        "#...#.#.#",
+        "#...S.D.#",
+        "#.#...#.#",
+        "#.....#.#",
+        "#########",
+    ),
+    (
+        "#########",
+        "#..#..#G#",
+        "#..#B.#.#",
+        "#.....#.#",
+        "#..#..#.#",
+        "#S....D.#",
+        "#..##.#.#",
+        "#P....#.#",
+        "#########",
+    ),
+)
+
+
+def switch_maze(seed: int) -> tuple[str, ...]:
+    """Select and orient one of the compact box-and-switch puzzles."""
+    orientation, index = divmod(seed, len(_SWITCH_MAZES))
+    rows = _SWITCH_MAZES[index]
+    if orientation % 2:
+        rows = tuple(row[::-1] for row in rows)
+    for _ in range(orientation // 2 % 4):
+        rows = tuple("".join(column) for column in zip(*reversed(rows)))
+    return rows
+
+
 def _neighbors(cell: Coordinate, step: int = 1) -> tuple[Coordinate, ...]:
     x, y = cell
     return ((x + step, y), (x - step, y), (x, y + step), (x, y - step))
@@ -131,7 +168,7 @@ def generate_maze(seed: int) -> tuple[str, ...]:
 
 def maze_distances(state: GameState) -> dict[Coordinate, int]:
     """Return goal distances through free cells, treating the box as blocked."""
-    blocked = state.walls | {state.box}
+    blocked = state.blocking_walls | {state.box}
     pending = deque([state.goal])
     distances = {state.goal: 0}
     while pending:
@@ -209,9 +246,9 @@ def parse_layout(rows: Sequence[str]) -> tuple[GameState, int, int]:
     if width == 0 or any(len(row) != width for row in rows):
         raise ValueError("All layout rows must have the same non-zero width")
 
-    found: dict[str, list[Coordinate]] = {"P": [], "B": [], "G": []}
+    found: dict[str, list[Coordinate]] = {tile: [] for tile in "PBGSD"}
     walls: set[Coordinate] = set()
-    valid = {"#", ".", "P", "B", "G"}
+    valid = {"#", ".", *found}
     for y, row in enumerate(rows):
         for x, tile in enumerate(row):
             if tile not in valid:
@@ -224,6 +261,8 @@ def parse_layout(rows: Sequence[str]) -> tuple[GameState, int, int]:
     for tile, name in (("P", "player"), ("B", "box"), ("G", "goal")):
         if len(found[tile]) != 1:
             raise ValueError(f"Layout must contain exactly one {name} ({tile})")
+    if len(found["S"]) != len(found["D"]) or len(found["S"]) > 1:
+        raise ValueError("Layout must contain one switch (S) and one door (D), or neither")
 
     height = len(rows)
     boundary = (
@@ -240,6 +279,8 @@ def parse_layout(rows: Sequence[str]) -> tuple[GameState, int, int]:
         box=found["B"][0],
         goal=found["G"][0],
         walls=frozenset(walls),
+        switch=found["S"][0] if found["S"] else None,
+        door=found["D"][0] if found["D"] else None,
     )
     return state, width, height
 
