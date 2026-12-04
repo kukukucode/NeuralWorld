@@ -8,7 +8,7 @@ from experiments.sound_comparison import Comparison, main
 from game import Action
 from game.layouts import maze_distances, parse_layout
 from game.physics import apply_action
-from music.direction_cues import cue_for_action
+from music.direction_cues import PITCHES, cue_for_action, cue_pcm
 
 
 def test_hint_predicts_blocking_and_distance_changes_without_moving() -> None:
@@ -20,6 +20,16 @@ def test_hint_predicts_blocking_and_distance_changes_without_moving() -> None:
     assert state.player == (1, 1) and state.step_count == 0
     moved = apply_action(state, Action.RIGHT).state
     assert distances[moved.player] == distances[state.player] - 1
+
+
+def test_hints_distinguish_major_and_minor_with_matched_timing() -> None:
+    major, minor = PITCHES["closer"], PITCHES["farther"]
+    assert major[::2] == minor[::2]
+    assert major[1] - major[0] == 4
+    assert minor[1] - minor[0] == 3
+    assert PITCHES["blocked"] == tuple(pitch - 12 for pitch in minor)
+    for cue in PITCHES:
+        assert cue_pcm(cue, 44100, 2).shape == (12348, 2)
 
 
 def test_trial_order_records_actual_input_and_detects_interleaving() -> None:

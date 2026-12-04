@@ -12,12 +12,12 @@ from game.physics import apply_action
 
 Cue = Literal["closer", "farther", "blocked", "neutral"]
 
-# Two notes per cue keep duration and volume comparable across conditions.
-PITCHES: dict[Cue, tuple[int, int]] = {
-    "closer": (72, 79),
-    "farther": (72, 65),
-    "blocked": (50, 49),
-    "neutral": (69, 69),
+# Major and minor share the same root and fifth. Blocked uses the minor triad one octave lower.
+PITCHES: dict[Cue, tuple[int, int, int]] = {
+    "closer": (60, 64, 67),
+    "farther": (60, 63, 67),
+    "blocked": (48, 51, 55),
+    "neutral": (64, 64, 64),
 }
 
 
@@ -31,13 +31,16 @@ def cue_for_action(state: GameState, action: Action, distances: Mapping[Coordina
 
 
 def cue_pcm(cue: Cue, sample_rate: int, channels: int) -> np.ndarray:
-    """Render a short two-note cue with soft attack and release."""
-    time = np.arange(round(sample_rate * 0.105)) / sample_rate
+    """Render a three-note cue with the same timing and amplitude in each condition."""
+    note_samples = round(sample_rate * 0.080)
+    gap_samples = round(sample_rate * 0.020)
+    time = np.arange(note_samples) / sample_rate
     envelope = np.minimum(1.0, np.minimum(time / 0.008, (time[-1] - time) / 0.025))
-    notes = [
-        np.sin(2 * np.pi * (440 * 2 ** ((pitch - 69) / 12)) * time) * envelope
-        for pitch in PITCHES[cue]
-    ]
-    gap = np.zeros(round(sample_rate * 0.020))
-    pcm = (np.concatenate((notes[0], gap, notes[1])) * 9000).astype(np.int16)
+    pitches = PITCHES[cue]
+    pcm = np.zeros(len(pitches) * note_samples + (len(pitches) - 1) * gap_samples, dtype=np.int16)
+    for index, pitch in enumerate(pitches):
+        start = index * (note_samples + gap_samples)
+        frequency = 440 * 2 ** ((pitch - 69) / 12)
+        wave = np.sin(2 * np.pi * frequency * time) * envelope
+        pcm[start : start + note_samples] = (wave * 9000).astype(np.int16)
     return pcm if channels == 1 else np.repeat(pcm[:, None], channels, axis=1)
