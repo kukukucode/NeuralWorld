@@ -77,3 +77,25 @@ def test_from_scratch_right_side_uses_audio_without_calling_the_world_model() ->
     assert result is not None
     assert result["conditions"]["audio_learner"]["outcome"] == "goal"
     assert result["audio_learning"]["held_out_goal_probability"] == practice.audio.practice_scores
+
+
+def test_large_maze_practice_learns_from_episodes_and_transfers_without_a_checkpoint() -> None:
+    clips = {cue: cue_pcm(cue, 22050, 1) for cue in PITCHES}
+    practice = AudioPractice(clips, 22050, seed=0, swapped=False, maze_size=25)
+    assert practice.audio.practice_scores == [0.25]
+    assert practice.env.width == practice.env.height == 25
+    for step in range(64):
+        practice.step(finish=step == 63)
+    assert practice.start_distance > 1
+    assert practice.audio.listener.training_moves == 64
+    assert len(practice.audio.practice_scores) == 65
+    assert practice.audio.practice_scores[-1] > 0.6
+
+    pair = Comparison(0, 202, "silent", 0, watch=True, audio_hints=practice.audio, maze_size=25)
+    for _ in range(pair.max_steps):
+        pair.advance_ai(None)
+    report = pair.result()
+    assert report is not None and report["maze_size"] == 25
+    assert report["conditions"]["audio_learner"]["outcome"] == "goal"
+    assert report["conditions"]["audio_learner"]["steps"] == report["shortest_steps"] == 202
+    assert report["conditions"]["explorer"]["outcome"] == "step_limit"

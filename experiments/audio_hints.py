@@ -7,7 +7,7 @@ from collections.abc import Mapping
 import numpy as np
 
 from game import Action, NeuralWorldEnv
-from game.objects import GameState
+from game.objects import Coordinate, GameState
 from music.audio_reward import AudioRewardMemory
 from music.direction_cues import Cue, cue_for_action
 
@@ -47,13 +47,17 @@ class AudioHints:
             finally:
                 env.close()
 
-    def previews(self, state: GameState) -> dict[Action, Cue]:
-        return {action: cue_for_action(state, action) for action in MOVES}
+    def previews(
+        self, state: GameState, *, static_distances: Mapping[Coordinate, int] | None = None,
+    ) -> dict[Action, Cue]:
+        return {action: cue_for_action(state, action, static_distances=static_distances) for action in MOVES}
 
     def clips(self, cues: Mapping[Action, Cue]) -> list[np.ndarray]:
         return [self.waveforms[cues[action]] for action in MOVES]
 
-    def preferred_actions(self, state: GameState) -> tuple[tuple[Action, ...], dict[Action, Cue]]:
-        cues = self.previews(state)
+    def preferred_actions(
+        self, state: GameState, *, static_distances: Mapping[Coordinate, int] | None = None,
+    ) -> tuple[tuple[Action, ...], dict[Action, Cue]]:
+        cues = self.previews(state, static_distances=static_distances)
         indices = self.listener.preferred_indices(self.clips(cues))
         return tuple(MOVES[index] for index in indices), cues

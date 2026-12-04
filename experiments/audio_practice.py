@@ -9,6 +9,8 @@ import pygame
 
 from experiments.audio_hints import MOVES, PRACTICE_MAZE, AudioHints, maze_orientations
 from game import NeuralWorldEnv
+from game.layouts import generate_maze, maze_distances, parse_layout
+from game.objects import Coordinate
 from music.direction_cues import Cue
 
 _TEST_MAZES = (
@@ -17,34 +19,86 @@ _TEST_MAZES = (
 )
 
 
+def _near_goal(
+    layout: tuple[str, ...], distance: int, rng: np.random.Generator,
+) -> tuple[tuple[str, ...], dict[Coordinate, int]]:
+    state, _, _ = parse_layout(layout)
+    distances = maze_distances(state)
+    starts = sorted(cell for cell, steps in distances.items() if steps == distance)
+    x, y = starts[int(rng.integers(len(starts)))]
+    px, py = state.player
+    rows = [list(row) for row in layout]
+    rows[py][px] = "."
+    rows[y][x] = "P"
+    return tuple("".join(row) for row in rows), distances
+
+
 class AudioPractice:
-    """Learn by sampling one move per maze, and evaluate without learning."""
+    """Learn from played moves and evaluate on a separate set of forks."""
 
     def __init__(
         self, waveforms: Mapping[Cue, np.ndarray], sample_rate: int, *, seed: int, swapped: bool,
+        maze_size: int = 5,
     ) -> None:
         self.audio = AudioHints(waveforms, sample_rate, swapped=swapped, automatic_practice=False)
         self.rng = np.random.default_rng(seed)
-        self.layouts = maze_orientations(PRACTICE_MAZE)
-        self.env = NeuralWorldEnv(layout=self.layouts[0], max_steps=1, tile_size=60, render_mode="rgb_array")
-        self.env.reset()
+        self.maze_size = maze_size
+        self.large = maze_size > 5
+        if self.large:
+            self.layouts = tuple(generate_maze(seed + 2**64 + i, size=maze_size) for i in range(4))
+        else:
+            self.layouts = maze_orientations(PRACTICE_MAZE)
+        self.env = NeuralWorldEnv(
+            layout=self.layouts[0], max_steps=8 if self.large else 1,
+            tile_size=300 // maze_size, render_mode="rgb_array",
+        )
         self.last_move: str | None = None
         self.last_reward = 0.0
         self.goals = 0
+        self.moves = 0
+        self.episodes = 0
+        self.start_distance = 1
+        self._needs_reset = True
+        self._episode: list[tuple[np.ndarray, float]] = []
+        self._distances: dict[Coordinate, int] | None = None
+        self._reset_episode()
         self.tests: list[tuple[list[np.ndarray], list[int]]] = []
-        for base in _TEST_MAZES:
-            for layout in maze_orientations(base):
-                with NeuralWorldEnv(layout=layout, max_steps=1) as test_env:
+        if self.large:
+            test_layouts = (
+                _near_goal(generate_maze(seed + 2**65 + i, size=maze_size), 1, self.rng)
+                for i in range(8)
+            )
+        else:
+            test_layouts = ((layout, None) for base in _TEST_MAZES for layout in maze_orientations(base))
+        for layout, distances in test_layouts:
+            with NeuralWorldEnv(layout=layout, max_steps=1) as test_env:
+                test_env.reset()
+                clips = self.audio.clips(self.audio.previews(test_env.state, static_distances=distances))
+                correct = []
+                for index, action in enumerate(MOVES):
                     test_env.reset()
-                    clips = self.audio.clips(self.audio.previews(test_env.state))
-                    correct = []
-                    for index, action in enumerate(MOVES):
-                        test_env.reset()
-                        _, _, goal, _, _ = test_env.step(action)
-                        if goal:
-                            correct.append(index)
-                    self.tests.append((clips, correct))
+                    _, _, goal, _, _ = test_env.step(action)
+                    if goal:
+                        correct.append(index)
+                self.tests.append((clips, correct))
         self.audio.practice_scores.append(self.test_score())
+
+    def _reset_episode(self) -> None:
+        layout = self.layouts[self.episodes % len(self.layouts)]
+        if self.large:
+            self.start_distance = min(4, 1 + self.goals // 3)
+            layout, self._distances = _near_goal(layout, self.start_distance, self.rng)
+        self.env.reset(options={"layout": layout})
+        self._needs_reset = False
+
+    def _learn_episode(self) -> None:
+        outcome = 0.0
+        for clip, reward in reversed(self._episode):
+            outcome = reward + 0.80 * outcome
+            self.audio.listener.learn(clip, outcome)
+        self._episode.clear()
+        self.episodes += 1
+        self._needs_reset = True
 
     def test_score(self) -> float:
         """Expected success under the current policy on fixed, held-out forks."""
@@ -54,16 +108,19 @@ class AudioPractice:
         ]
         return float(np.mean(success))
 
-    def step(self) -> Cue:
-        count = self.audio.listener.training_moves
-        self.env.reset(options={"layout": self.layouts[count % len(self.layouts)]})
-        cues = self.audio.previews(self.env.state)
+    def step(self, *, finish: bool = False) -> Cue:
+        if self._needs_reset:
+            self._reset_episode()
+        cues = self.audio.previews(self.env.state, static_distances=self._distances)
         clips = self.audio.clips(cues)
         probabilities = self.audio.listener.practice_probabilities(clips)
         index = int(self.rng.choice(len(MOVES), p=probabilities))
         action = MOVES[index]
-        _, reward, goal, _, _ = self.env.step(action)
-        self.audio.listener.learn(clips[index], reward)
+        _, reward, goal, truncated, _ = self.env.step(action)
+        self._episode.append((clips[index], reward))
+        if goal or truncated or finish:
+            self._learn_episode()
+        self.moves += 1
         self.last_move = action.name
         self.last_reward = reward
         self.goals += int(goal)
@@ -82,11 +139,14 @@ def draw_practice(
         screen.blit(font.render(value, True, color), position)
 
     history = practice.audio.practice_scores
-    moves = practice.audio.listener.training_moves
+    moves = practice.moves
     best = max(history)
     screen.blit(title.render("Learning from sound", True, text), (24, 16))
     label(f"Practice {moves}/{total}    Goals {practice.goals}", (24, 56), color=muted)
-    label("Practice maze", (24, 90))
+    if practice.large:
+        label(f"{practice.maze_size}x{practice.maze_size} maze   Start {practice.start_distance} moves away", (24, 90))
+    else:
+        label("Practice maze", (24, 90))
     frame = practice.env.render()
     assert frame is not None
     screen.blit(pygame.surfarray.make_surface(frame.swapaxes(0, 1)), (24, 117))
@@ -127,16 +187,16 @@ def draw_practice(
 def run_practice(
     screen: pygame.Surface, channel: pygame.mixer.Channel, sounds: Mapping[Cue, pygame.mixer.Sound],
     waveforms: Mapping[Cue, np.ndarray], sample_rate: int, *,
-    seed: int, swapped: bool, total: int, step_ms: int,
+    seed: int, swapped: bool, total: int, step_ms: int, maze_size: int = 5,
 ) -> AudioHints | None:
-    practice = AudioPractice(waveforms, sample_rate, seed=seed, swapped=swapped)
+    practice = AudioPractice(waveforms, sample_rate, seed=seed, swapped=swapped, maze_size=maze_size)
     paused = False
     next_move = pygame.time.get_ticks() + step_ms
     clock = pygame.time.Clock()
     title, font = pygame.font.Font(None, 38), pygame.font.Font(None, 22)
     try:
         while True:
-            done = practice.audio.listener.training_moves >= total
+            done = practice.moves >= total
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     return None
@@ -148,7 +208,7 @@ def run_practice(
                     return practice.audio
                 if event.key == pygame.K_r:
                     practice.env.close()
-                    practice = AudioPractice(waveforms, sample_rate, seed=seed, swapped=swapped)
+                    practice = AudioPractice(waveforms, sample_rate, seed=seed, swapped=swapped, maze_size=maze_size)
                     paused, done = False, False
                     channel.stop()
                     next_move = pygame.time.get_ticks() + step_ms
@@ -157,7 +217,7 @@ def run_practice(
                     next_move = pygame.time.get_ticks() + step_ms
             now = pygame.time.get_ticks()
             if not paused and not done and now >= next_move:
-                channel.play(sounds[practice.step()])
+                channel.play(sounds[practice.step(finish=practice.moves + 1 == total)])
                 next_move = now + step_ms
             draw_practice(screen, practice, total, title, font, paused=paused)
             clock.tick(30)
