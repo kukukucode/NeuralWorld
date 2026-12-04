@@ -10,8 +10,9 @@ import numpy as np
 class AudioRewardMemory:
     """Associate an acoustic pattern with the mean reward that followed it."""
 
-    def __init__(self, sample_rate: int) -> None:
+    def __init__(self, sample_rate: int, *, relative_pitch: bool = False) -> None:
         self.sample_rate = sample_rate
+        self.relative_pitch = relative_pitch
         self.experiences: dict[tuple[float, ...], tuple[float, int]] = {}
 
     def _pattern(self, pcm: np.ndarray) -> tuple[float, ...]:
@@ -23,6 +24,9 @@ class AudioRewardMemory:
             spectrum = np.abs(np.fft.rfft((part - part.mean()) * np.hanning(len(part)), n=length))
             peak = int(np.argmax(spectrum[1:])) + 1
             peaks.append(float(np.log2(peak * self.sample_rate / length)))
+        if self.relative_pitch:
+            # Compare intervals across transpositions. Quantize the estimates to semitones.
+            return tuple(round(12 * (pitch - peaks[0])) / 12 for pitch in peaks[1:])
         return tuple(peaks)
 
     @property
