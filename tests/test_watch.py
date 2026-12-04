@@ -1,0 +1,56 @@
+from pathlib import Path
+
+import pygame
+import pytest
+
+from data.dataset import StateCodec
+from game import Action, NeuralWorldEnv
+from game.play import WATCH_STEP_MS, main
+from models.state_mlp import StateMLP, TrainingConfig, save_checkpoint
+from planning import RandomShootingPlanner
+
+
+def test_watch_plays_without_input_and_can_pause_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
+    layout = ("#####", "#PG.#", "#B..#", "#...#", "#####")
+    env = NeuralWorldEnv(render_mode="human", layout=layout)
+    monkeypatch.setattr("game.play.NeuralWorldEnv", lambda **_kwargs: env)
+    codec = StateCodec(env.width, env.height)
+    model = StateMLP(codec.state_size, hidden_sizes=(8,))
+    checkpoint = save_checkpoint(
+        tmp_path / "model.pt", model, codec=codec, training_config=TrainingConfig(epochs=1),
+    )
+    monkeypatch.setattr("sys.argv", ["neuralworld-play", "--watch", "--watch-checkpoint", str(checkpoint)])
+    monkeypatch.setattr(RandomShootingPlanner, "select_action", lambda *_args: Action.RIGHT)
+    tick = 0
+    monkeypatch.setattr(pygame.time, "get_ticks", lambda: tick)
+
+    def scripted_frames():
+        nonlocal tick
+        tick += WATCH_STEP_MS
+        yield [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_SPACE)]
+        tick += WATCH_STEP_MS
+        yield [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_DOWN)]
+        assert env.state.step_count == 0
+        assert "Paused" in pygame.display.get_caption()[0]
+        yield [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_SPACE)]
+        tick += WATCH_STEP_MS
+        yield []
+        assert env.state.player == env.state.goal
+        assert "Goal reached" in pygame.display.get_caption()[0]
+        tick += WATCH_STEP_MS
+        yield []
+        assert env.state.step_count == 1
+        yield [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_r)]
+        assert env.state.step_count == 0
+        tick += WATCH_STEP_MS
+        yield []
+        assert env.state.player == env.state.goal
+        yield [pygame.event.Event(pygame.QUIT)]
+
+    frames = scripted_frames()
+    monkeypatch.setattr(pygame.event, "get", lambda: next(frames))
+    main()
