@@ -4,11 +4,14 @@ from pathlib import Path
 import pygame
 import pytest
 
+from data.dataset import StateCodec
 from experiments.sound_comparison import Comparison, main
 from game import Action
 from game.layouts import maze_distances, parse_layout
 from game.physics import apply_action, shortest_solution_steps
-from music.direction_cues import PITCHES, cue_for_action, cue_pcm
+from models.state_mlp import StateMLP, TrainingConfig, save_checkpoint
+from music.direction_cues import PITCHES, Cue, cue_for_action, cue_pcm
+from planning import RandomShootingPlanner
 
 
 def test_hint_predicts_blocking_and_distance_changes_without_moving() -> None:
@@ -103,3 +106,76 @@ def test_cli_plays_audio_and_saves_pairs_after_condition_changes(
     assert first["maze"] == "standard" and second["maze"] == "box_gate"
     assert not first["interleaved"] and not second["interleaved"]
     assert second["conditions"]["neutral"]["preview_requests"] == 1
+
+
+def test_ai_advances_both_sides_and_leaves_a_finished_side_at_goal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pair = Comparison(seed=42, max_steps=200, control="silent", first=0, box_gate=True, watch=True)
+    codec = StateCodec(9, 9)
+    planner = RandomShootingPlanner(StateMLP(codec.state_size), codec)
+    monkeypatch.setattr(planner, "select_action", lambda *_args: Action.NOOP)
+    left, right = pair.trials
+    assert pair.best is not None
+    for step in range(1, pair.best + 1):
+        assert pair.advance_ai(planner) == "closer"
+        assert left.steps == right.steps == step
+    assert right.outcome == "goal"
+    assert right.pushes == 1
+    assert left.outcome is None
+    assert left.last_action is Action.NOOP
+    assert pair.advance_ai(planner) is None
+    assert left.steps == right.steps + 1
+
+
+def test_ai_watch_cli_pauses_and_saves_results_without_key_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
+    codec = StateCodec(9, 9)
+    model = StateMLP(codec.state_size, hidden_sizes=(8,))
+    checkpoint = save_checkpoint(
+        tmp_path / "model.pt", model, codec=codec, training_config=TrainingConfig(epochs=1),
+    )
+    output = tmp_path / "ai_results.jsonl"
+    monkeypatch.setattr("sys.argv", [
+        "sound_comparison", "--watch", "--box-gate", "--max-steps", "2", "--step-ms", "350",
+        "--checkpoint", str(checkpoint), "--output", str(output),
+    ])
+    step_pairs: list[tuple[int, int]] = []
+    advance = Comparison.advance_ai
+
+    def record_moves(self: Comparison, planner: RandomShootingPlanner) -> Cue | None:
+        cue = advance(self, planner)
+        step_pairs.append((self.trials[0].steps, self.trials[1].steps))
+        return cue
+
+    monkeypatch.setattr(Comparison, "advance_ai", record_moves)
+    tick = 0
+    monkeypatch.setattr(pygame.time, "get_ticks", lambda: tick)
+
+    def scripted_frames():
+        nonlocal tick
+        tick = 350
+        yield []
+        assert step_pairs == [(1, 1)]
+        yield [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_SPACE)]
+        tick = 1050
+        yield [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RIGHT, mod=0)]
+        assert step_pairs == [(1, 1)]
+        yield [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_SPACE)]
+        tick = 1400
+        yield []
+        assert step_pairs == [(1, 1), (2, 2)]
+        yield [pygame.event.Event(pygame.QUIT)]
+
+    frames = scripted_frames()
+    monkeypatch.setattr(pygame.event, "get", lambda: next(frames))
+    main()
+    result = json.loads(output.read_text(encoding="utf-8"))
+    assert result["mode"] == "ai_watch"
+    assert result["checkpoint"] == str(checkpoint)
+    assert "order" not in result
+    assert set(result["conditions"]) == {"model", "model_with_hint"}
+    assert all(side["outcome"] == "step_limit" for side in result["conditions"].values())
