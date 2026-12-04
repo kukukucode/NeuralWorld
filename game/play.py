@@ -1,4 +1,4 @@
-"""Keyboard-controlled entry point for the game environment."""
+"""Play the game with the keyboard or watch the model choose each move."""
 
 from __future__ import annotations
 
@@ -7,10 +7,15 @@ import sys
 from pathlib import Path
 from secrets import randbits
 
+import numpy as np
+
 from game._version import APP_NAME
 from game.env import NeuralWorldEnv
 from game.layouts import CHALLENGE_LAYOUTS, generate_maze
 from game.objects import Action
+
+DEFAULT_CHECKPOINT = Path("artifacts/v0.2/state_mlp.pt")
+WATCH_STEP_MS = 350
 
 
 def main() -> None:
@@ -20,9 +25,14 @@ def main() -> None:
         "--layout", choices=(*CHALLENGE_LAYOUTS, "random-maze"),
         help="select a fixed challenge or a procedurally generated maze",
     )
+    parser.add_argument("--watch", action="store_true", help="watch the AI play automatically")
+    parser.add_argument(
+        "--watch-checkpoint", type=Path, default=DEFAULT_CHECKPOINT,
+        help="trained model for the AI player",
+    )
     parser.add_argument("--music", action="store_true", help="play the adaptive soundtrack")
     parser.add_argument(
-        "--music-checkpoint", type=Path, default=Path("artifacts/v0.2/state_mlp.pt"),
+        "--music-checkpoint", type=Path, default=DEFAULT_CHECKPOINT,
         help="trained model for the adaptive soundtrack",
     )
     parser.add_argument("--music-rules", type=Path, help="JSON overrides for soundtrack rules")
@@ -47,6 +57,23 @@ def main() -> None:
             parser.error(f"{exc}. Train the model with python -m experiments.one_step for --music.")
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
             parser.error(f"could not load adaptive music: {exc}")
+
+    planner = None
+    if args.watch:
+        from models.state_mlp import load_checkpoint
+        from planning import RandomShootingPlanner
+
+        try:
+            if args.music and args.watch_checkpoint == args.music_checkpoint:
+                model, codec = forecaster.model, forecaster.codec
+            else:
+                model, codec, _ = load_checkpoint(args.watch_checkpoint)
+            # With a one-step horizon, a single prediction per action covers every candidate.
+            planner = RandomShootingPlanner(model, codec, horizon=1, candidates=len(Action))
+        except FileNotFoundError as exc:
+            parser.error(f"{exc}. Train the model with python -m experiments.one_step for --watch.")
+        except (OSError, TypeError, ValueError, RuntimeError) as exc:
+            parser.error(f"could not load AI player: {exc}")
 
     key_actions = {
         pygame.K_UP: Action.UP,
@@ -74,6 +101,8 @@ def main() -> None:
     try:
         if args.music and (env.width, env.height) != (forecaster.codec.width, forecaster.codec.height):
             parser.error("music checkpoint dimensions do not match the game")
+        if planner is not None and (env.width, env.height) != (planner.codec.width, planner.codec.height):
+            parser.error("watch checkpoint dimensions do not match the game")
         observation, _ = env.reset(seed=seed)
         if args.music:
             try:
@@ -85,6 +114,12 @@ def main() -> None:
                 soundtrack = None
                 print(f"Adaptive music unavailable: {exc}", file=sys.stderr)
 
+        rng = np.random.default_rng(seed) if planner is not None else None
+        next_move = pygame.time.get_ticks() + WATCH_STEP_MS
+        paused = False
+        result = ""
+        last_action = None
+        caption = APP_NAME
         running = True
         while running:
             music_dirty = False
@@ -99,7 +134,16 @@ def main() -> None:
                     elif event.key == pygame.K_r:
                         observation, _ = env.reset(seed=seed)
                         music_dirty = True
-                    elif event.key in key_actions:
+                        if planner is not None:
+                            rng = np.random.default_rng(seed)
+                            next_move = pygame.time.get_ticks() + WATCH_STEP_MS
+                            paused = False
+                            result = ""
+                            last_action = None
+                    elif planner is not None and event.key == pygame.K_SPACE:
+                        paused = not paused
+                        next_move = pygame.time.get_ticks() + WATCH_STEP_MS
+                    elif planner is None and event.key in key_actions:
                         observation, _, terminated, truncated, info = env.step(key_actions[event.key])
                         music_dirty |= info["moved"]
                         if terminated or truncated:
@@ -108,6 +152,26 @@ def main() -> None:
                             pygame.time.wait(350)
                             observation, _ = env.reset(seed=seed)
                             music_dirty = True
+            if running and planner is not None:
+                now = pygame.time.get_ticks()
+                if not paused and not result and now >= next_move:
+                    assert rng is not None
+                    last_action = planner.select_action(observation, rng)
+                    observation, _, terminated, truncated, info = env.step(last_action)
+                    next_move = now + WATCH_STEP_MS
+                    music_dirty |= info["moved"]
+                    if terminated:
+                        result = "Goal reached"
+                        if soundtrack is not None:
+                            soundtrack.play_goal()
+                    elif truncated:
+                        result = "Step limit reached"
+                status = result or ("Paused" if paused else "Playing")
+                action = last_action.name if last_action is not None else "–"
+                title = f"{APP_NAME} | AI Watch | {status} | Step {env.state.step_count} | {action}"
+                if title != caption:
+                    pygame.display.set_caption(title)
+                    caption = title
             if running and soundtrack is not None:
                 if music_dirty:
                     soundtrack.set_state(forecaster(observation))
