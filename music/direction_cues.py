@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 
 import numpy as np
 
-from game.objects import Action, GameState
+from game.objects import Action, Coordinate, GameState
 from game.physics import apply_action, shortest_solution_steps
 
 Cue = Literal["closer", "farther", "blocked", "neutral"]
@@ -20,14 +21,22 @@ PITCHES: dict[Cue, tuple[int, int, int]] = {
 }
 
 
-def cue_for_action(state: GameState, action: Action) -> Cue:
+def cue_for_action(
+    state: GameState, action: Action, *, static_distances: Mapping[Coordinate, int] | None = None,
+) -> Cue:
     preview = apply_action(state, action)
     if preview.collided or not preview.moved:
         return "blocked"
-    after = shortest_solution_steps(preview.state)
+    if static_distances is not None and not preview.pushed:
+        # Generated mazes park the box in an immovable corner. One distance
+        # field is exact for every player position on that board.
+        after = static_distances.get(preview.state.player)
+        before = static_distances.get(state.player)
+    else:
+        after = shortest_solution_steps(preview.state)
+        before = shortest_solution_steps(state) if after is not None else None
     if after is None:
         return "blocked"
-    before = shortest_solution_steps(state)
     if before is None or after < before:
         return "closer"
     return "farther"

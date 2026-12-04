@@ -123,3 +123,13 @@ def test_switch_mazes_require_box_movement_on_both_axes() -> None:
         assert state.player not in maze_distances(state)
         assert shortest_solution_steps(state) in (24, 28)
 
+
+def test_large_generated_maze_is_reproducible_and_reachable() -> None:
+    layout = generate_maze(0, size=25)
+    assert layout == generate_maze(0, size=25)
+    state, width, height = parse_layout(layout)
+    assert (width, height) == (25, 25)
+    distances = maze_distances(state)
+    assert distances[state.player] == shortest_solution_steps(state) == 202
+    assert len(distances) == width * height - len(state.walls) - 1
+

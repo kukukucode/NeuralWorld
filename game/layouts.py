@@ -127,10 +127,11 @@ def _farthest_cell(grid: list[list[str]], start: Coordinate) -> Coordinate:
     return farthest
 
 
-def generate_maze(seed: int) -> tuple[str, ...]:
-    """Carve a seeded 9×9 maze with a route that never requires moving the box."""
+def generate_maze(seed: int, *, size: int = 9) -> tuple[str, ...]:
+    """Carve an odd-sized seeded maze with the box in an immovable corner."""
+    if size < 9 or size % 2 == 0:
+        raise ValueError("maze size must be odd and at least 9")
     rng = Random(seed)
-    size = 9
     grid = [["#"] * size for _ in range(size)]
     rooms = [(x, y) for y in range(1, size, 2) for x in range(1, size, 2)]
     box = rng.choice(((1, 1), (1, size - 2), (size - 2, 1), (size - 2, size - 2)))

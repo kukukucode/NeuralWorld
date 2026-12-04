@@ -16,7 +16,7 @@ from experiments.audio_hints import AudioHints
 from experiments.audio_practice import run_practice
 from game import Action, NeuralWorldEnv
 from game._version import APP_NAME
-from game.layouts import generate_box_maze, generate_maze, switch_maze
+from game.layouts import generate_box_maze, generate_maze, maze_distances, switch_maze
 from game.objects import Coordinate
 from game.physics import shortest_solution_steps
 from music.direction_cues import PITCHES, Cue, cue_for_action, cue_pcm
@@ -25,7 +25,10 @@ if TYPE_CHECKING:
     from planning import RandomShootingPlanner
 
 Control = Literal["silent", "neutral"]
-Condition = Literal["silent", "neutral", "hint", "model", "model_with_hint", "model_with_audio", "audio_learner"]
+Condition = Literal[
+    "silent", "neutral", "hint", "model", "model_with_hint", "model_with_audio", "audio_learner", "explorer",
+    "explorer_with_hint",
+]
 MazeKind = Literal["standard", "box_gate", "box_puzzle", "switch_maze"]
 MoveKey = tuple[Coordinate, Coordinate, Action]
 DEFAULT_OUTPUT = Path("artifacts/sound_comparison/results.jsonl")
@@ -48,6 +51,8 @@ LABELS = {
     "model": "Model only", "model_with_hint": "Model + route hints",
     "model_with_audio": "Model + learned sounds",
     "audio_learner": "Learner from sound",
+    "explorer": "Explorer without audio",
+    "explorer_with_hint": "Explorer + route hints",
 }
 MAZE_LABELS: dict[MazeKind, str] = {
     "standard": "Standard maze", "box_gate": "Box gate", "box_puzzle": "Box puzzle (3 pushes)",
@@ -103,6 +108,7 @@ class Comparison:
         self, seed: int, max_steps: int, control: Control, first: int, *,
         box_gate: bool = False, watch: bool = False, hard_box: bool = False,
         maze_kind: MazeKind | None = None, audio_hints: AudioHints | None = None,
+        maze_size: int = 9,
     ) -> None:
         self.seed = seed
         self.max_steps = max_steps
@@ -110,24 +116,29 @@ class Comparison:
         self.first = first
         self.active = first
         self.maze_kind: MazeKind = maze_kind or ("box_puzzle" if hard_box else "box_gate" if box_gate else "standard")
+        self.maze_size = maze_size
+        if maze_size != 9 and self.maze_kind != "standard":
+            raise ValueError("large boards use the standard generated maze")
         self.watch = watch
         self.audio_hints = audio_hints
         if self.maze_kind == "switch_maze":
             layout = switch_maze(seed)
         elif self.maze_kind == "standard":
-            layout = generate_maze(seed)
+            layout = generate_maze(seed, size=maze_size)
         else:
             layout = generate_box_maze(seed, hard=self.maze_kind == "box_puzzle")
         conditions = (control, "hint")
         if watch:
+            baseline = "model" if maze_size == 9 else "explorer"
             if audio_hints is None:
-                conditions = ("model", "model_with_hint")
+                conditions = (baseline, "model_with_hint" if maze_size == 9 else "explorer_with_hint")
             else:
-                conditions = ("model", "audio_learner" if audio_hints.practice_scores else "model_with_audio")
+                right = "audio_learner" if maze_size != 9 or audio_hints.practice_scores else "model_with_audio"
+                conditions = (baseline, right)
         self.trials = tuple(
             Trial(
                 NeuralWorldEnv(
-                    layout=layout, max_steps=max_steps, tile_size=TILE_SIZE, render_mode="rgb_array",
+                    layout=layout, max_steps=max_steps, tile_size=BOARD_SIZE // maze_size, render_mode="rgb_array",
                 ),
                 condition,
             )
@@ -135,7 +146,9 @@ class Comparison:
         )
         for trial in self.trials:
             trial.env.reset(seed=seed)
-        self.best = shortest_solution_steps(self.trials[0].env.state)
+        start = self.trials[0].env.state
+        self.static_distances = maze_distances(start) if maze_size != 9 else None
+        self.best = shortest_solution_steps(start) if self.static_distances is None else self.static_distances[start.player]
         self.order: list[Condition] = []
         self.interleaved = False
         self.rngs = (np.random.default_rng(seed), np.random.default_rng(seed))
@@ -152,37 +165,40 @@ class Comparison:
             trial.manual_moves += int(self.watch)
             return None
         trial.previews += 1
-        if trial.condition in ("silent", "model"):
+        if trial.condition in ("silent", "model", "explorer"):
             return None
         if trial.condition == "neutral":
             return "neutral"
-        return cue_for_action(trial.env.state, action)
+        return cue_for_action(trial.env.state, action, static_distances=self.static_distances)
 
-    def advance_ai(self, planner: RandomShootingPlanner) -> Cue | None:
+    def advance_ai(self, planner: RandomShootingPlanner | None) -> Cue | None:
         """Advance each unfinished side once and return the right side's cue."""
         cue = None
         for trial, rng in zip(self.trials, self.rngs):
             if trial.outcome is not None:
                 continue
             env = trial.env
-            observation = env.state.observation(width=env.width, height=env.height)
             cues = None
             if trial.condition in ("model_with_audio", "audio_learner"):
                 assert self.audio_hints is not None
-                options, cues = self.audio_hints.preferred_actions(env.state)
+                options, cues = self.audio_hints.preferred_actions(env.state, static_distances=self.static_distances)
             else:
                 options = trial.exploration_actions()
-            if trial.condition == "audio_learner":
+            if trial.condition in ("audio_learner", "explorer", "explorer_with_hint"):
                 action = options[int(rng.integers(len(options)))]
             else:
+                assert planner is not None
+                observation = env.state.observation(width=env.width, height=env.height)
                 action = planner.select_action(observation, rng, first_actions=options)
             if cues is not None:
                 cue = cues[action]
-            elif trial.condition == "model_with_hint":
-                cue = cue_for_action(env.state, action)
+            elif trial.condition in ("model_with_hint", "explorer_with_hint"):
+                cue = cue_for_action(env.state, action, static_distances=self.static_distances)
                 if cue != "closer":
                     for alternative in ARROWS.values():
-                        if alternative != action and cue_for_action(env.state, alternative) == "closer":
+                        if alternative != action and cue_for_action(
+                            env.state, alternative, static_distances=self.static_distances,
+                        ) == "closer":
                             action, cue = alternative, "closer"
                             break
             trial.move(action)
@@ -208,6 +224,7 @@ class Comparison:
             "mode": mode,
             "seed": self.seed,
             "maze": self.maze_kind,
+            "maze_size": self.maze_size,
             "max_steps": self.max_steps,
             "shortest_steps": self.best,
             "conditions": conditions,
@@ -237,7 +254,7 @@ def draw_comparison(
     title = "AI move comparison" if pair.watch else "Sound hint comparison"
     screen.blit(title_font.render(title, True, foreground), (MARGIN, 16))
     maze = MAZE_LABELS[pair.maze_kind]
-    subtitle = f"{maze}    Seed {pair.seed}    Shortest {pair.best}    Limit {pair.max_steps}"
+    subtitle = f"{maze} {pair.maze_size}x{pair.maze_size}    Seed {pair.seed}    Shortest {pair.best}    Limit {pair.max_steps}"
     if pair.audio_hints is not None and pair.audio_hints.practice_scores:
         subtitle += f"    Audio score {pair.audio_hints.practice_scores[-1]:.0%}"
     screen.blit(font.render(subtitle, True, secondary), (MARGIN, 53))
@@ -255,8 +272,9 @@ def draw_comparison(
         frame = trial.env.render()
         assert frame is not None
         board = pygame.surfarray.make_surface(frame.swapaxes(0, 1))
-        screen.blit(board, (x, 117))
-        pygame.draw.rect(screen, border, (x - 2, 115, BOARD_SIZE + 4, BOARD_SIZE + 4), 2)
+        rect = board.get_rect(center=(x + BOARD_SIZE // 2, 117 + BOARD_SIZE // 2))
+        screen.blit(board, rect)
+        pygame.draw.rect(screen, border, rect.inflate(4, 4), 2)
         status = {"goal": "Goal reached", "step_limit": "Step limit"}.get(trial.outcome)
         counts = f"Steps {trial.steps}   Hits {trial.collisions}   Pushes {trial.pushes}   Previews {trial.previews}"
         if pair.watch:
@@ -280,6 +298,8 @@ def draw_comparison(
             help_text = "Arrows Move   Tab Switch side   Shift+Arrows Preview   Space Resume both   Esc Exit"
         else:
             help_text = "Space Pause & take control   B Box   R Retry both   N Next maze   Esc Exit"
+    if pair.maze_size != 9:
+        help_text = help_text.replace("B Box   ", "")
     screen.blit(font.render(help_text, True, secondary), (MARGIN, 506))
     pygame.display.flip()
 
@@ -287,7 +307,7 @@ def draw_comparison(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Compare directional audio cues on the same maze")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max-steps", type=int, default=200)
+    parser.add_argument("--max-steps", type=int, help="limit per side (default: 200, or 800 for 25x25)")
     parser.add_argument("--control", choices=("silent", "neutral"), default="silent")
     parser.add_argument("--first", choices=("control", "hint"), default="control")
     maze_options = parser.add_mutually_exclusive_group()
@@ -297,18 +317,24 @@ def main() -> None:
     parser.add_argument("--watch", action="store_true", help="watch both AIs move together")
     parser.add_argument("--listen", action="store_true", help="let the right AI choose from sounds learned in practice")
     parser.add_argument("--from-scratch", action="store_true", help="show the right AI learn from an empty memory")
-    parser.add_argument("--practice-moves", type=int, default=32, help="number of visible practice moves")
+    parser.add_argument("--maze-size", type=int, choices=(9, 25), default=9)
+    parser.add_argument("--practice-moves", type=int, help="visible practice moves (default: 32, or 64 for 25x25)")
     parser.add_argument("--swap-tones", action="store_true", help="swap the major and minor signals before learning")
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT, help="model used by both AIs")
     parser.add_argument("--step-ms", type=int, default=350, help="milliseconds between AI moves")
     parser.add_argument("--output", type=Path, help="JSONL path for completed pairs")
     args = parser.parse_args()
-    if args.seed < 0 or min(args.max_steps, args.step_ms, args.practice_moves) < 1:
+    large = args.maze_size == 25
+    max_steps = args.max_steps if args.max_steps is not None else (800 if large else 200)
+    practice_moves = args.practice_moves if args.practice_moves is not None else (64 if large else 32)
+    if args.seed < 0 or min(max_steps, args.step_ms, practice_moves) < 1:
         parser.error("--seed must be non-negative and step limits, timing and practice moves must be positive")
     if args.listen and not args.watch:
         parser.error("--listen requires --watch")
     if args.from_scratch and not args.listen:
         parser.error("--from-scratch requires --watch --listen")
+    if large and any((args.box_gate, args.box_puzzle, args.switch_maze)):
+        parser.error("--maze-size 25 uses the standard generated maze")
     if args.swap_tones and not args.listen:
         parser.error("--swap-tones requires --listen")
     if args.watch and (args.control != "silent" or args.first != "control"):
@@ -316,7 +342,7 @@ def main() -> None:
     output = args.output or (WATCH_OUTPUT if args.watch else DEFAULT_OUTPUT)
 
     planner = None
-    if args.watch:
+    if args.watch and not large:
         from models.state_mlp import load_checkpoint
         from planning import RandomShootingPlanner
 
@@ -346,7 +372,7 @@ def main() -> None:
             pygame.display.set_caption(f"{APP_NAME} | Audio Learning")
             audio_hints = run_practice(
                 screen, channel, sounds, waveforms, sample_rate, seed=args.seed, swapped=args.swap_tones,
-                total=args.practice_moves, step_ms=args.step_ms,
+                total=practice_moves, step_ms=args.step_ms, maze_size=25 if large else 5,
             )
             if audio_hints is None:
                 return
@@ -359,10 +385,11 @@ def main() -> None:
         font = pygame.font.Font(None, 21)
         clock = pygame.time.Clock()
         pair = Comparison(
-            args.seed, args.max_steps, args.control, int(args.first == "hint"),
+            args.seed, max_steps, args.control, int(args.first == "hint"),
             box_gate=args.box_gate, watch=args.watch, hard_box=args.box_puzzle,
             maze_kind="switch_maze" if args.switch_maze else None,
             audio_hints=audio_hints,
+            maze_size=args.maze_size,
         )
         if planner is not None and (planner.codec.width, planner.codec.height) != (9, 9):
             parser.error("watch checkpoint dimensions must match the 9x9 comparison maze")
@@ -391,6 +418,8 @@ def main() -> None:
                     elif key in (pygame.K_r, pygame.K_n, pygame.K_c, pygame.K_o, pygame.K_b):
                         if args.watch and key in (pygame.K_c, pygame.K_o):
                             continue
+                        if large and key == pygame.K_b:
+                            continue
                         seed = pair.seed + int(key == pygame.K_n)
                         control = pair.control
                         if key == pygame.K_c:
@@ -401,7 +430,7 @@ def main() -> None:
                             maze_kind = MAZE_KINDS[(MAZE_KINDS.index(maze_kind) + 1) % len(MAZE_KINDS)]
                         pair = Comparison(
                             seed, pair.max_steps, control, first,
-                            watch=args.watch, maze_kind=maze_kind, audio_hints=audio_hints,
+                            watch=args.watch, maze_kind=maze_kind, audio_hints=audio_hints, maze_size=args.maze_size,
                         )
                         saved = False
                         paused = False
@@ -412,7 +441,7 @@ def main() -> None:
                         cue = pair.apply(ARROWS[key], preview=preview)
                         if cue is not None:
                             channel.play(sounds[cue])
-                if planner is not None and not paused and not saved:
+                if pair.watch and not paused and not saved:
                     now = pygame.time.get_ticks()
                     if now >= next_move:
                         cue = pair.advance_ai(planner)
@@ -422,7 +451,7 @@ def main() -> None:
                 if not saved:
                     result = pair.result()
                     if result is not None:
-                        if args.watch:
+                        if planner is not None:
                             result["checkpoint"] = str(args.checkpoint)
                         log.write(json.dumps(result) + "\n")
                         log.flush()
