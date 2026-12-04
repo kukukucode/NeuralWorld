@@ -12,18 +12,31 @@ from music.audio_reward import AudioRewardMemory
 from music.direction_cues import Cue, cue_for_action
 
 MOVES = tuple(action for action in Action if action != Action.NOOP)
-_PRACTICE_MAZE = ("#####", "#.#.#", "#.PG#", "#..B#", "#####")
+PRACTICE_MAZE = ("#####", "#.#.#", "#.PG#", "#..B#", "#####")
+
+
+def maze_orientations(layout: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
+    rotations = [layout]
+    for _ in range(3):
+        layout = tuple("".join(column) for column in zip(*reversed(layout)))
+        rotations.append(layout)
+    return tuple(rotations)
 
 
 class AudioHints:
     """Translate candidate moves to their actual sound buffers."""
 
-    def __init__(self, waveforms: Mapping[Cue, np.ndarray], sample_rate: int, *, swapped: bool) -> None:
+    def __init__(
+        self, waveforms: Mapping[Cue, np.ndarray], sample_rate: int, *,
+        swapped: bool, automatic_practice: bool = True,
+    ) -> None:
         self.waveforms = waveforms
         self.swapped = swapped
         self.listener = AudioRewardMemory(sample_rate)
-        layout = _PRACTICE_MAZE
-        for _ in range(4):
+        self.practice_scores: list[float] = []
+        if not automatic_practice:
+            return
+        for layout in maze_orientations(PRACTICE_MAZE):
             env = NeuralWorldEnv(layout=layout, max_steps=1)
             try:
                 for action in MOVES:
@@ -33,9 +46,14 @@ class AudioHints:
                     self.listener.learn(pcm, actual_reward)
             finally:
                 env.close()
-            layout = tuple("".join(column) for column in zip(*reversed(layout)))
+
+    def previews(self, state: GameState) -> dict[Action, Cue]:
+        return {action: cue_for_action(state, action) for action in MOVES}
+
+    def clips(self, cues: Mapping[Action, Cue]) -> list[np.ndarray]:
+        return [self.waveforms[cues[action]] for action in MOVES]
 
     def preferred_actions(self, state: GameState) -> tuple[tuple[Action, ...], dict[Action, Cue]]:
-        cues = {action: cue_for_action(state, action) for action in MOVES}
-        indices = self.listener.preferred_indices([self.waveforms[cue] for cue in cues.values()])
+        cues = self.previews(state)
+        indices = self.listener.preferred_indices(self.clips(cues))
         return tuple(MOVES[index] for index in indices), cues

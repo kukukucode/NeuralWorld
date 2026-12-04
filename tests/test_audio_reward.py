@@ -1,6 +1,8 @@
 import pytest
 
 from experiments.audio_hints import AudioHints
+from experiments.audio_practice import AudioPractice
+from experiments.sound_comparison import Comparison
 from game import Action
 from game.layouts import parse_layout, switch_maze
 from game.physics import apply_action, shortest_solution_steps
@@ -36,3 +38,42 @@ def test_practice_transfers_to_a_new_switch_maze_with_either_sound_assignment(sw
         actions, _ = audio.preferred_actions(state)
         state = apply_action(state, actions[0]).state
     assert state.player == state.goal and state.box == state.switch
+
+
+def test_visible_practice_begins_empty_and_scores_only_held_out_choices() -> None:
+    clips = {cue: cue_pcm(cue, 44100, 1) for cue in PITCHES}
+    practice = AudioPractice(clips, 44100, seed=0, swapped=False)
+    assert practice.audio.listener.training_moves == 0
+    assert len(practice.tests) == 8
+    assert practice.audio.practice_scores == [0.25]
+    for _ in range(8):
+        practice.step()
+    assert practice.test_score() > 0.75
+    assert len(practice.audio.practice_scores) == 9
+    assert practice.audio.listener.training_moves == 8
+    assert all(0 <= score <= 1 for score in practice.audio.practice_scores)
+
+
+def test_from_scratch_right_side_uses_audio_without_calling_the_world_model() -> None:
+    clips = {cue: cue_pcm(cue, 44100, 1) for cue in PITCHES}
+    practice = AudioPractice(clips, 44100, seed=0, swapped=False)
+    for _ in range(8):
+        practice.step()
+
+    class CountingPlanner:
+        calls = 0
+
+        def select_action(self, *_args, **_kwargs) -> Action:
+            self.calls += 1
+            return Action.NOOP
+
+    planner = CountingPlanner()
+    pair = Comparison(seed=0, max_steps=24, control="silent", first=0, watch=True,
+                      maze_kind="switch_maze", audio_hints=practice.audio)
+    for _ in range(24):
+        pair.advance_ai(planner)
+    assert planner.calls == 24
+    result = pair.result()
+    assert result is not None
+    assert result["conditions"]["audio_learner"]["outcome"] == "goal"
+    assert result["audio_learning"]["held_out_goal_probability"] == practice.audio.practice_scores
