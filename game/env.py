@@ -75,8 +75,9 @@ class NeuralWorldEnv(gym.Env[dict[str, object], int]):
         super().reset(seed=seed)
         options = options or {}
 
-        if self._custom_layout is not None:
-            rows = self._custom_layout
+        custom_layout = options.get("layout", self._custom_layout)
+        if custom_layout is not None:
+            rows = custom_layout
             layout_index: int | None = None
         else:
             requested = options.get("layout_index")
@@ -88,9 +89,10 @@ class NeuralWorldEnv(gym.Env[dict[str, object], int]):
                     raise ValueError(f"layout_index must be in [0, {len(LAYOUTS) - 1}]")
             rows = LAYOUTS[layout_index]
 
-        self._state, width, height = parse_layout(rows)
+        state, width, height = parse_layout(rows)
         if (width, height) != (self.width, self.height):
             raise ValueError("All layouts used by an environment must have equal dimensions")
+        self._state = state
 
         observation = self._observation()
         info = {"layout_index": layout_index, "seed": seed, "success": False}

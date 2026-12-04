@@ -129,6 +129,22 @@ def generate_maze(seed: int) -> tuple[str, ...]:
     return tuple("".join(row) for row in grid)
 
 
+def shortest_maze_steps(state: GameState) -> int:
+    """Count the shortest route in a generated maze, where the box is a dead end."""
+    blocked = state.walls | {state.box}
+    pending = deque([(state.player, 0)])
+    seen = {state.player}
+    while pending:
+        cell, steps = pending.popleft()
+        if cell == state.goal:
+            return steps
+        for neighbor in _neighbors(cell):
+            if neighbor not in blocked and neighbor not in seen:
+                seen.add(neighbor)
+                pending.append((neighbor, steps + 1))
+    raise ValueError("generated maze has no route to its goal")
+
+
 def parse_layout(rows: Sequence[str]) -> tuple[GameState, int, int]:
     """Validate and parse an ASCII layout into an initial game state."""
 
