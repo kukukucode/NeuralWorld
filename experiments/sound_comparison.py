@@ -14,7 +14,7 @@ import numpy as np
 import pygame
 
 from experiments.audio_hints import AudioHints
-from experiments.audio_practice import run_practice
+from experiments.audio_practice import PRACTICE_ROOTS, TEST_ROOTS, run_practice
 from experiments.learning_settings import MAZE_KINDS, MAZE_LABELS, LearningSettings, MazeKind, MenuExit, show_settings
 from game import Action, NeuralWorldEnv
 from game._version import APP_NAME
@@ -230,11 +230,16 @@ class Comparison:
             for trial in self.trials:
                 conditions[trial.condition]["manual_moves"] = trial.manual_moves
             if self.audio_hints is not None:
-                result["audio_learning"] = {
+                learning: dict[str, object] = {
                     "practice_moves": self.audio_hints.listener.training_moves,
                     "swapped_tones": self.audio_hints.swapped,
                     "held_out_goal_probability": self.audio_hints.practice_scores,
                 }
+                if self.audio_hints.listener.relative_pitch:
+                    learning.update(
+                        practice_root_midi=PRACTICE_ROOTS, test_root_midi=TEST_ROOTS, comparison_root_midi=TEST_ROOTS[0],
+                    )
+                result["audio_learning"] = learning
         else:
             result.update(order=self.order, interleaved=self.interleaved)
         return result
@@ -252,7 +257,7 @@ def draw_comparison(
     maze = MAZE_LABELS[pair.maze_kind]
     subtitle = f"{maze} {pair.maze_size}x{pair.maze_size}    Seed {pair.seed}    Shortest {pair.best}    Limit {pair.max_steps}"
     if pair.audio_hints is not None and pair.audio_hints.practice_scores:
-        subtitle += f"    Audio score {pair.audio_hints.practice_scores[-1]:.0%}"
+        subtitle += f"    Unseen chords {pair.audio_hints.practice_scores[-1]:.0%}"
     screen.blit(font.render(subtitle, True, secondary), (MARGIN, 53))
     if pair.maze_kind == "switch_maze":
         instruction = "Park the orange box on the purple switch to open the door."
@@ -399,9 +404,8 @@ def main() -> None:
             nonlocal planner, audio_hints, active_sounds, learning_planner, tried_learning_checkpoint
             pygame.display.set_caption(learning_caption)
             while True:
-                practice_waveforms, active_sounds = trial_audio(selected.swap_tones)
                 result = run_practice(
-                    screen, channel, active_sounds, practice_waveforms, sample_rate,
+                    screen, channel, sample_rate, channels,
                     seed=selected.seed, swapped=selected.swap_tones, total=selected.practice_moves,
                     step_ms=selected.step_ms, maze_size=25 if selected.maze_size == 25 else 5,
                     edit_settings=lambda: show_settings(screen, selected),
@@ -412,6 +416,7 @@ def main() -> None:
                 if result is None:
                     return None
                 audio_hints = result
+                active_sounds = {cue: pygame.sndarray.make_sound(pcm) for cue, pcm in result.waveforms.items()}
                 break
             channel.stop()
             if selected.maze_size == 9 and not tried_learning_checkpoint:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 
 import numpy as np
 import pygame
@@ -12,12 +12,24 @@ from experiments.learning_settings import LearningSettings, MenuExit
 from game import NeuralWorldEnv
 from game.layouts import generate_maze, maze_distances, parse_layout
 from game.objects import Coordinate
-from music.direction_cues import Cue
+from music.direction_cues import Cue, three_note_pcm
+
+PRACTICE_ROOTS = (57, 60, 63, 66, 69, 72)
+TEST_ROOTS = (58, 62, 67, 71)
 
 _TEST_MAZES = (
     ("#####", "#B..#", "#GP.#", "#...#", "#####"),
     ("#####", "#..B#", "#.PG#", "#.#.#", "#####"),
 )
+
+
+def _chord_bank(root: int, sample_rate: int, channels: int, *, swapped: bool) -> dict[Cue, np.ndarray]:
+    major = three_note_pcm((root, root + 4, root + 7), sample_rate, channels)
+    minor = three_note_pcm((root, root + 3, root + 7), sample_rate, channels)
+    # Use a distinct interval pattern for blocked moves at the same root as the other cues.
+    blocked = three_note_pcm((root, root + 3, root + 6), sample_rate, channels)
+    closer, farther = (minor, major) if swapped else (major, minor)
+    return {"closer": closer, "farther": farther, "blocked": blocked}
 
 
 def _near_goal(
@@ -38,11 +50,17 @@ class AudioPractice:
     """Learn from played moves and evaluate on a separate set of forks."""
 
     def __init__(
-        self, waveforms: Mapping[Cue, np.ndarray], sample_rate: int, *, seed: int, swapped: bool,
-        maze_size: int = 5,
+        self, sample_rate: int, channels: int, *, seed: int, swapped: bool, maze_size: int = 5,
     ) -> None:
-        self.audio = AudioHints(waveforms, sample_rate, swapped=swapped, automatic_practice=False)
+        self.practice_sounds = tuple(
+            _chord_bank(root, sample_rate, channels, swapped=swapped) for root in PRACTICE_ROOTS
+        )
+        test_sounds = tuple(_chord_bank(root, sample_rate, channels, swapped=swapped) for root in TEST_ROOTS)
+        self.audio = AudioHints(
+            test_sounds[0], sample_rate, swapped=swapped, automatic_practice=False, relative_pitch=True,
+        )
         self.rng = np.random.default_rng(seed)
+        self.sound_rng = np.random.default_rng(seed + 2**66)
         self.maze_size = maze_size
         self.large = maze_size > 5
         if self.large:
@@ -71,10 +89,12 @@ class AudioPractice:
             )
         else:
             test_layouts = ((layout, None) for base in _TEST_MAZES for layout in maze_orientations(base))
-        for layout, distances in test_layouts:
+        for test_index, (layout, distances) in enumerate(test_layouts):
             with NeuralWorldEnv(layout=layout, max_steps=1) as test_env:
                 test_env.reset()
-                clips = self.audio.clips(self.audio.previews(test_env.state, static_distances=distances))
+                cues = self.audio.previews(test_env.state, static_distances=distances)
+                bank = test_sounds[test_index % len(test_sounds)]
+                clips = self.audio.clips(cues, waveforms=bank)
                 correct = []
                 for index, action in enumerate(MOVES):
                     test_env.reset()
@@ -109,11 +129,12 @@ class AudioPractice:
         ]
         return float(np.mean(success))
 
-    def step(self, *, finish: bool = False) -> Cue:
+    def step(self, *, finish: bool = False) -> np.ndarray:
         if self._needs_reset:
             self._reset_episode()
         cues = self.audio.previews(self.env.state, static_distances=self._distances)
-        clips = self.audio.clips(cues)
+        bank = self.practice_sounds[int(self.sound_rng.integers(len(self.practice_sounds)))]
+        clips = self.audio.clips(cues, waveforms=bank)
         probabilities = self.audio.listener.practice_probabilities(clips)
         index = int(self.rng.choice(len(MOVES), p=probabilities))
         action = MOVES[index]
@@ -126,7 +147,7 @@ class AudioPractice:
         self.last_reward = reward
         self.goals += int(goal)
         self.audio.practice_scores.append(self.test_score())
-        return cues[action]
+        return clips[index]
 
 
 def draw_practice(
@@ -156,7 +177,7 @@ def draw_practice(
     else:
         label(f"Last move {practice.last_move}   Reward {practice.last_reward:+.2f}", (24, 434), color=muted)
 
-    label("Held-out choice score", (362, 90))
+    label("Unseen chord score", (362, 90))
     screen.blit(title.render(f"{history[-1]:.0%}", True, accent), (362, 119))
     label(f"Start {history[0]:.0%}    Best {best:.0%}", (475, 131), color=muted)
     left, right, top, bottom = 405, 689, 185, 386
@@ -175,6 +196,7 @@ def draw_practice(
     label(str(total), (right - 20, 399), color=muted)
     label("Practice moves", (505, 399), color=muted)
     label("Chance of choosing the goal in one move", (362, 434), color=muted)
+    label(f"Roots: {len(PRACTICE_ROOTS)} for practice / {len(TEST_ROOTS)} for testing", (362, 456), color=muted)
     if moves >= total:
         footer = "Practice complete   Enter Watch both AIs   R Start from zero   Esc Exit"
     elif paused:
@@ -188,12 +210,11 @@ def draw_practice(
 
 
 def run_practice(
-    screen: pygame.Surface, channel: pygame.mixer.Channel, sounds: Mapping[Cue, pygame.mixer.Sound],
-    waveforms: Mapping[Cue, np.ndarray], sample_rate: int, *,
+    screen: pygame.Surface, channel: pygame.mixer.Channel, sample_rate: int, channels: int, *,
     seed: int, swapped: bool, total: int, step_ms: int, maze_size: int = 5,
     edit_settings: Callable[[], LearningSettings | MenuExit] | None = None,
 ) -> AudioHints | LearningSettings | None:
-    practice = AudioPractice(waveforms, sample_rate, seed=seed, swapped=swapped, maze_size=maze_size)
+    practice = AudioPractice(sample_rate, channels, seed=seed, swapped=swapped, maze_size=maze_size)
     paused = False
     next_move = pygame.time.get_ticks() + step_ms
     clock = pygame.time.Clock()
@@ -221,7 +242,7 @@ def run_practice(
                     return practice.audio
                 if event.key == pygame.K_r:
                     practice.env.close()
-                    practice = AudioPractice(waveforms, sample_rate, seed=seed, swapped=swapped, maze_size=maze_size)
+                    practice = AudioPractice(sample_rate, channels, seed=seed, swapped=swapped, maze_size=maze_size)
                     paused, done = False, False
                     channel.stop()
                     next_move = pygame.time.get_ticks() + step_ms
@@ -230,7 +251,8 @@ def run_practice(
                     next_move = pygame.time.get_ticks() + step_ms
             now = pygame.time.get_ticks()
             if not paused and not done and now >= next_move:
-                channel.play(sounds[practice.step(finish=practice.moves + 1 == total)])
+                played = practice.step(finish=practice.moves + 1 == total)
+                channel.play(pygame.sndarray.make_sound(played))
                 next_move = now + step_ms
             draw_practice(screen, practice, total, title, font, paused=paused, settings_available=edit_settings is not None)
             clock.tick(30)

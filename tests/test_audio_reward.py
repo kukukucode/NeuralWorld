@@ -1,13 +1,15 @@
+from unittest.mock import patch
+
 import pytest
 
 from experiments.audio_hints import AudioHints
-from experiments.audio_practice import AudioPractice
+from experiments.audio_practice import PRACTICE_ROOTS, TEST_ROOTS, AudioPractice
 from experiments.sound_comparison import Comparison
 from game import Action
 from game.layouts import parse_layout, switch_maze
 from game.physics import apply_action, shortest_solution_steps
 from music.audio_reward import AudioRewardMemory
-from music.direction_cues import PITCHES, cue_pcm
+from music.direction_cues import PITCHES, cue_pcm, three_note_pcm
 
 
 def test_memory_can_learn_opposite_preferences_from_the_same_audio() -> None:
@@ -40,14 +42,26 @@ def test_practice_transfers_to_a_new_switch_maze_with_either_sound_assignment(sw
     assert state.player == state.goal and state.box == state.switch
 
 
-def test_visible_practice_begins_empty_and_scores_only_held_out_choices() -> None:
-    clips = {cue: cue_pcm(cue, 44100, 1) for cue in PITCHES}
-    practice = AudioPractice(clips, 44100, seed=0, swapped=False)
+@pytest.mark.parametrize("swapped", [False, True])
+def test_visible_practice_begins_empty_and_scores_only_held_out_choices(swapped: bool) -> None:
+    practice = AudioPractice(22050, 1, seed=0, swapped=swapped)
     assert practice.audio.listener.training_moves == 0
     assert len(practice.tests) == 8
     assert practice.audio.practice_scores == [0.25]
-    for _ in range(8):
-        practice.step()
+    with patch.object(practice.audio.listener, "learn", wraps=practice.audio.listener.learn) as learn:
+        for _ in range(8):
+            practice.step()
+        trained = {call.args[0].tobytes() for call in learn.call_args_list}
+    evaluated = {clip.tobytes() for clips, _ in practice.tests for clip in clips}
+    heard_roots = sum(
+        any(clip.tobytes() in trained for clip in bank.values()) for bank in practice.practice_sounds
+    )
+    assert heard_roots > 1
+    assert trained.isdisjoint(evaluated)
+    assert trained.isdisjoint(clip.tobytes() for clip in practice.audio.waveforms.values())
+    for root in TEST_ROOTS:
+        for third in (3, 4):
+            assert three_note_pcm((root, root + third, root + 7), 22050, 1).tobytes() in evaluated
     assert practice.test_score() > 0.75
     assert len(practice.audio.practice_scores) == 9
     assert practice.audio.listener.training_moves == 8
@@ -55,8 +69,7 @@ def test_visible_practice_begins_empty_and_scores_only_held_out_choices() -> Non
 
 
 def test_from_scratch_right_side_uses_audio_without_calling_the_world_model() -> None:
-    clips = {cue: cue_pcm(cue, 44100, 1) for cue in PITCHES}
-    practice = AudioPractice(clips, 44100, seed=0, swapped=False)
+    practice = AudioPractice(44100, 1, seed=0, swapped=False)
     for _ in range(8):
         practice.step()
 
@@ -77,11 +90,13 @@ def test_from_scratch_right_side_uses_audio_without_calling_the_world_model() ->
     assert result is not None
     assert result["conditions"]["audio_learner"]["outcome"] == "goal"
     assert result["audio_learning"]["held_out_goal_probability"] == practice.audio.practice_scores
+    assert result["audio_learning"]["practice_root_midi"] == PRACTICE_ROOTS
+    assert result["audio_learning"]["test_root_midi"] == TEST_ROOTS
+    assert result["audio_learning"]["comparison_root_midi"] == TEST_ROOTS[0]
 
 
 def test_large_maze_practice_learns_from_episodes_and_transfers_without_a_checkpoint() -> None:
-    clips = {cue: cue_pcm(cue, 22050, 1) for cue in PITCHES}
-    practice = AudioPractice(clips, 22050, seed=0, swapped=False, maze_size=25)
+    practice = AudioPractice(22050, 1, seed=0, swapped=False, maze_size=25)
     assert practice.audio.practice_scores == [0.25]
     assert practice.env.width == practice.env.height == 25
     for step in range(64):

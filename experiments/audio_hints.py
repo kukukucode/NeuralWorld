@@ -28,11 +28,11 @@ class AudioHints:
 
     def __init__(
         self, waveforms: Mapping[Cue, np.ndarray], sample_rate: int, *,
-        swapped: bool, automatic_practice: bool = True,
+        swapped: bool, automatic_practice: bool = True, relative_pitch: bool = False,
     ) -> None:
         self.waveforms = waveforms
         self.swapped = swapped
-        self.listener = AudioRewardMemory(sample_rate)
+        self.listener = AudioRewardMemory(sample_rate, relative_pitch=relative_pitch)
         self.practice_scores: list[float] = []
         if not automatic_practice:
             return
@@ -52,8 +52,11 @@ class AudioHints:
     ) -> dict[Action, Cue]:
         return {action: cue_for_action(state, action, static_distances=static_distances) for action in MOVES}
 
-    def clips(self, cues: Mapping[Action, Cue]) -> list[np.ndarray]:
-        return [self.waveforms[cues[action]] for action in MOVES]
+    def clips(
+        self, cues: Mapping[Action, Cue], *, waveforms: Mapping[Cue, np.ndarray] | None = None,
+    ) -> list[np.ndarray]:
+        bank = self.waveforms if waveforms is None else waveforms
+        return [bank[cues[action]] for action in MOVES]
 
     def preferred_actions(
         self, state: GameState, *, static_distances: Mapping[Coordinate, int] | None = None,
