@@ -66,3 +66,17 @@ def test_planning_experiment_records_matched_cases_and_metrics(tmp_path: Path) -
         assert metrics["mean_steps_to_goal"] is None
         assert 0 <= metrics["collision_rate"] <= 1
     assert json.loads((tmp_path / "metrics.json").read_text(encoding="utf-8")) == report
+
+
+def test_planner_fallback_obeys_first_action_candidates() -> None:
+    env = NeuralWorldEnv()
+    observation, _ = env.reset(seed=42)
+    codec = StateCodec(env.width, env.height)
+    model = StateMLP(codec.state_size, hidden_sizes=(8,))
+    for parameter in model.parameters():
+        torch.nn.init.zeros_(parameter)
+    planner = RandomShootingPlanner(model, codec)
+    rng = np.random.default_rng(7)
+    assert planner.select_action(observation, rng, first_actions=(Action.LEFT,)) is Action.LEFT
+    with pytest.raises(ValueError, match="first_actions"):
+        planner.select_action(observation, rng, first_actions=())

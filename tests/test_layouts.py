@@ -6,8 +6,8 @@ import pytest
 
 from game import Action, NeuralWorldEnv
 from game.layouts import CHALLENGE_LAYOUTS, generate_box_maze, generate_maze, maze_distances, parse_layout
-from game.objects import ACTION_DELTAS
-from game.physics import shortest_solution_steps
+from game.objects import ACTION_DELTAS, GameState
+from game.physics import apply_action, shortest_solution_steps
 
 
 def test_layout_requires_closed_boundary() -> None:
@@ -77,4 +77,33 @@ def test_generated_box_gates_have_a_route_that_requires_a_push() -> None:
         assert (width, height) == (9, 9)
         assert state.player not in maze_distances(state), f"seed {seed} can bypass the box"
         assert shortest_solution_steps(state) is not None, f"seed {seed} has no solution"
+
+
+def _minimum_pushes(initial: GameState) -> int | None:
+    """Use a zero-one search to count pushes independently of movement steps."""
+    pending = deque([(initial, 0)])
+    costs = {(initial.player, initial.box): 0}
+    while pending:
+        state, pushes = pending.popleft()
+        if pushes != costs[(state.player, state.box)]:
+            continue
+        if state.player == state.goal:
+            return pushes
+        for action in Action:
+            move = apply_action(state, action)
+            positions = (move.state.player, move.state.box)
+            cost = pushes + int(move.pushed)
+            if positions not in costs or cost < costs[positions]:
+                costs[positions] = cost
+                enqueue = pending.append if move.pushed else pending.appendleft
+                enqueue((move.state, cost))
+    return None
+
+
+def test_box_puzzle_moves_the_box_back_and_requires_three_pushes() -> None:
+    assert generate_box_maze(42, hard=True) == generate_box_maze(42, hard=True)
+    assert generate_box_maze(42, hard=True) != generate_box_maze(42)
+    for seed in range(30):
+        state, _, _ = parse_layout(generate_box_maze(seed, hard=True))
+        assert _minimum_pushes(state) == 3, f"seed {seed}"
 

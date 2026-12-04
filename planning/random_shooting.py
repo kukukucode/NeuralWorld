@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -54,8 +55,15 @@ class RandomShootingPlanner:
         self.horizon = horizon
         self.candidates = candidates
 
-    def select_action(self, observation: dict[str, object], rng: np.random.Generator) -> Action:
-        """Use predicted progress toward the goal to choose one real action."""
+    def select_action(
+        self, observation: dict[str, object], rng: np.random.Generator, *,
+        first_actions: Sequence[Action] | None = None,
+    ) -> Action:
+        """Choose an action using model rollouts, optionally restricting the first move."""
+        pool = tuple(Action) if first_actions is None else tuple(first_actions)
+        if not pool or any(not isinstance(action, Action) for action in pool):
+            raise ValueError("first_actions must contain at least one game action")
+        eligible = np.asarray(tuple(dict.fromkeys(pool)), dtype=np.int64)
         walls = np.asarray(observation["walls"], dtype=bool)
         if walls.shape != (self.codec.height, self.codec.width):
             raise ValueError("observation dimensions do not match the checkpoint codec")
@@ -63,8 +71,8 @@ class RandomShootingPlanner:
         distances = _goal_distances(walls, (goal_x, goal_y))
 
         actions = rng.integers(len(Action), size=(self.horizon, self.candidates))
-        # Every possible first action gets a chance, even with a small budget.
-        actions[0] = rng.permutation(np.arange(self.candidates) % len(Action))
+        # Every eligible first action gets a chance, even with a small budget.
+        actions[0] = rng.permutation(np.resize(eligible, self.candidates))
         parameter = next(self.model.parameters())
         state = torch.as_tensor(
             self.codec.encode(observation), dtype=parameter.dtype, device=parameter.device,
@@ -83,5 +91,5 @@ class RandomShootingPlanner:
         delay = np.arange(self.horizon)[:, None] / self.horizon
         scores = np.where(valid_prefix, distances[py, px] + delay, np.inf).min(axis=0)
         if not np.isfinite(scores).any():
-            return Action(int(rng.integers(len(Action))))
+            return Action(int(eligible[rng.integers(len(eligible))]))
         return Action(int(actions[0, scores.argmin()]))
