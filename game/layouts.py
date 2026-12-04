@@ -130,7 +130,7 @@ def generate_maze(seed: int) -> tuple[str, ...]:
 
 
 def maze_distances(state: GameState) -> dict[Coordinate, int]:
-    """Return goal distances in a generated maze, whose box is in a dead end."""
+    """Return goal distances through free cells, treating the box as blocked."""
     blocked = state.walls | {state.box}
     pending = deque([state.goal])
     distances = {state.goal: 0}
@@ -149,6 +149,49 @@ def shortest_maze_steps(state: GameState) -> int:
         return maze_distances(state)[state.player]
     except KeyError:
         raise ValueError("generated maze has no route to its goal") from None
+
+
+def generate_box_maze(seed: int) -> tuple[str, ...]:
+    """Put a movable box across a required turn, with a pocket to push it into."""
+    rng = Random(seed)
+    for attempt in range(32):
+        rows = generate_maze(seed if attempt == 0 else rng.getrandbits(64))
+        state, width, height = parse_layout(rows)
+        distances = maze_distances(state)
+        route = [state.player]
+        while route[-1] != state.goal:
+            cell = route[-1]
+            route.append(next(
+                neighbor for neighbor in _neighbors(cell)
+                if distances.get(neighbor) == distances[cell] - 1
+            ))
+
+        gates = []
+        for previous, gate in zip(route, route[1:-1]):
+            x, y = gate
+            pocket = (2 * x - previous[0], 2 * y - previous[1])
+            px, py = pocket
+            if pocket not in state.walls:
+                continue
+            if not (0 < px < width - 1 and 0 < py < height - 1):
+                continue
+            far_room = (2 * px - x, 2 * py - y)
+            # Seal an unused leaf to make the pocket a dead end instead of opening a shortcut.
+            if far_room in route or far_room in state.walls:
+                continue
+            if sum(cell not in state.walls for cell in _neighbors(far_room)) == 1:
+                gates.append((gate, pocket, far_room))
+
+        if gates:
+            (x, y), (px, py), (fx, fy) = rng.choice(gates)
+            grid = [list(row) for row in rows]
+            bx, by = state.box
+            grid[by][bx] = "."
+            grid[y][x] = "B"
+            grid[py][px] = "."
+            grid[fy][fx] = "#"
+            return tuple("".join(row) for row in grid)
+    return CHALLENGE_LAYOUTS["box-gate"]
 
 
 def parse_layout(rows: Sequence[str]) -> tuple[GameState, int, int]:
