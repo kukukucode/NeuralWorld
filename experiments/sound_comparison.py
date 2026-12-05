@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import Counter
+from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -19,7 +19,7 @@ from experiments.learning_settings import MAZE_KINDS, MAZE_LABELS, LearningSetti
 from game import Action, NeuralWorldEnv
 from game._version import APP_NAME
 from game.layouts import generate_box_maze, generate_maze, maze_distances, switch_maze
-from game.objects import Coordinate
+from game.objects import ACTION_DELTAS, Coordinate
 from game.physics import shortest_solution_steps
 from music.direction_cues import PITCHES, Cue, cue_for_action, cue_pcm
 
@@ -31,7 +31,7 @@ Condition = Literal[
     "silent", "neutral", "hint", "model", "model_with_hint", "model_with_audio", "audio_learner", "explorer",
     "explorer_with_hint",
 ]
-MoveKey = tuple[Coordinate, Coordinate, Action]
+Position = tuple[Coordinate, Coordinate]
 DEFAULT_OUTPUT = Path("artifacts/sound_comparison/results.jsonl")
 WATCH_OUTPUT = Path("artifacts/sound_comparison/ai_results.jsonl")
 DEFAULT_CHECKPOINT = Path("artifacts/v0.2/state_mlp.pt")
@@ -46,6 +46,12 @@ ARROWS = {
     pygame.K_DOWN: Action.DOWN,
     pygame.K_LEFT: Action.LEFT,
     pygame.K_RIGHT: Action.RIGHT,
+}
+REVERSE = {
+    Action.UP: Action.DOWN,
+    Action.DOWN: Action.UP,
+    Action.LEFT: Action.RIGHT,
+    Action.RIGHT: Action.LEFT,
 }
 LABELS = {
     "silent": "Silent control", "neutral": "Neutral tone control", "hint": "Directional hints",
@@ -63,12 +69,12 @@ class Trial:
     condition: Condition
     collisions: int = 0
     pushes: int = 0
+    revisits: int = 0
     previews: int = 0
     manual_moves: int = 0
     outcome: str | None = None
     last_action: Action | None = None
-    attempts: Counter[MoveKey] = field(default_factory=Counter)
-    blocked_attempts: set[MoveKey] = field(default_factory=set)
+    routes: dict[Position, dict[Action, Position | None]] = field(default_factory=dict)
 
     @property
     def steps(self) -> int:
@@ -77,10 +83,24 @@ class Trial:
     def move(self, action: Action) -> None:
         state = self.env.state
         _, _, terminated, truncated, info = self.env.step(action)
-        key = (state.player, state.box, action)
-        self.attempts[key] += 1
-        if info["collided"]:
-            self.blocked_attempts.add(key)
+        origin = (state.player, state.box)
+        moves = self.routes.setdefault(origin, {})
+        if info["moved"]:
+            state = self.env.state
+            destination = (state.player, state.box)
+            self.revisits += int(destination in self.routes)
+            moves[action] = destination
+            arrivals = self.routes.setdefault(destination, {})
+            # Adjacent visited squares are mutually reachable while the box stays in place.
+            x, y = state.player
+            for direction, reverse in REVERSE.items():
+                dx, dy = ACTION_DELTAS[direction]
+                neighbor = ((x + dx, y + dy), state.box)
+                if neighbor in self.routes:
+                    arrivals[direction] = neighbor
+                    self.routes[neighbor][reverse] = destination
+        else:
+            moves[action] = None
         self.last_action = action
         self.collisions += info["collided"]
         self.pushes += info["pushed"]
@@ -90,11 +110,22 @@ class Trial:
             self.outcome = "step_limit"
 
     def exploration_actions(self) -> tuple[Action, ...]:
+        """Try new directions, then backtrack to the nearest remaining branch."""
         state = self.env.state
-        keys = [(state.player, state.box, action) for action in ARROWS.values()]
-        choices = [key for key in keys if key not in self.blocked_attempts] or keys
-        least_tried = min(self.attempts[key] for key in choices)
-        return tuple(key[2] for key in choices if self.attempts[key] == least_tried)
+        start = (state.player, state.box)
+        pending: deque[tuple[Position, Action | None]] = deque([(start, None)])
+        seen = {start}
+        while pending:
+            position, first_move = pending.popleft()
+            moves = self.routes.get(position, {})
+            untried = tuple(action for action in ARROWS.values() if action not in moves)
+            if untried:
+                return untried if first_move is None else (first_move,)
+            for action, destination in moves.items():
+                if destination is not None and destination not in seen:
+                    seen.add(destination)
+                    pending.append((destination, action if first_move is None else first_move))
+        return ()
 
 
 class Comparison:
@@ -180,6 +211,9 @@ class Comparison:
                 options, cues = self.audio_hints.preferred_actions(env.state, static_distances=self.static_distances)
             else:
                 options = trial.exploration_actions()
+                if not options:
+                    trial.outcome = "exploration_exhausted"
+                    continue
             if trial.condition in ("audio_learner", "explorer", "explorer_with_hint"):
                 action = options[int(rng.integers(len(options)))]
             else:
@@ -226,9 +260,10 @@ class Comparison:
             "conditions": conditions,
         }
         if self.watch:
-            result["exploration"] = "least_tried_unblocked"
+            result["exploration"] = "untried_then_nearest_branch"
             for trial in self.trials:
                 conditions[trial.condition]["manual_moves"] = trial.manual_moves
+                conditions[trial.condition]["revisits"] = trial.revisits
             if self.audio_hints is not None:
                 learning: dict[str, object] = {
                     "practice_moves": self.audio_hints.listener.training_moves,
@@ -276,13 +311,15 @@ def draw_comparison(
         rect = board.get_rect(center=(x + BOARD_SIZE // 2, 117 + BOARD_SIZE // 2))
         screen.blit(board, rect)
         pygame.draw.rect(screen, border, rect.inflate(4, 4), 2)
-        status = {"goal": "Goal reached", "step_limit": "Step limit"}.get(trial.outcome)
+        status = {
+            "goal": "Goal reached", "step_limit": "Step limit", "exploration_exhausted": "Exploration done",
+        }.get(trial.outcome)
         counts = f"Steps {trial.steps}   Hits {trial.collisions}   Pushes {trial.pushes}   Previews {trial.previews}"
         if pair.watch:
             action = trial.last_action.name if trial.last_action is not None else "-"
             current = "Manual control" if paused and active else "Paused" if paused else "Playing"
             status = f"{status or current}   Last move {action}"
-            counts = f"Steps {trial.steps}   Hits {trial.collisions}   Pushes {trial.pushes}"
+            counts = f"Steps {trial.steps}   Hits {trial.collisions}   Pushes {trial.pushes}   Revisits {trial.revisits}"
         else:
             status = status or ("Active" if active else "Waiting")
         if trial.env.state.door is not None:
