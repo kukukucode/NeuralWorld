@@ -5,8 +5,8 @@ import pygame
 import pytest
 
 from data.dataset import StateCodec
-from experiments.sound_comparison import Comparison, main
-from game import Action
+from experiments.sound_comparison import Comparison, Trial, main
+from game import Action, NeuralWorldEnv
 from game.layouts import maze_distances, parse_layout, switch_maze
 from game.physics import apply_action, shortest_solution_steps
 from models.state_mlp import StateMLP, TrainingConfig, save_checkpoint
@@ -156,6 +156,42 @@ def test_model_side_tries_new_actions_after_colliding(monkeypatch: pytest.Monkey
     for _ in range(3):
         pair.advance_ai(planner)
     assert left.env.state.player != start
+
+
+def test_model_exploration_backtracks_to_an_untried_branch() -> None:
+    layout = ("#######", "#..P.G#", "###.###", "###B###", "#######")
+    with NeuralWorldEnv(layout=layout) as env:
+        env.reset()
+        trial = Trial(env, "model")
+        for action in (Action.LEFT, Action.UP, Action.DOWN, Action.LEFT):
+            trial.move(action)
+
+        assert Action.RIGHT not in trial.exploration_actions()
+        for action in (Action.UP, Action.DOWN, Action.LEFT):
+            trial.move(action)
+        assert trial.exploration_actions() == (Action.RIGHT,)
+        trial.move(Action.RIGHT)
+        assert trial.exploration_actions() == (Action.RIGHT,)
+        trial.move(Action.RIGHT)
+        assert Action.LEFT not in trial.exploration_actions()
+        trial.move(Action.RIGHT)
+        trial.move(Action.RIGHT)
+        assert trial.outcome == "goal"
+        assert trial.revisits == 2
+
+
+def test_model_exploration_avoids_reentering_known_squares_in_a_loop() -> None:
+    layout = ("#######", "#....G#", "#.P...#", "#....B#", "#######")
+    with NeuralWorldEnv(layout=layout) as env:
+        env.reset()
+        trial = Trial(env, "model")
+        for action in (Action.LEFT, Action.DOWN, Action.RIGHT):
+            trial.move(action)
+
+        assert env.state.player == (2, 3)
+        assert Action.UP not in trial.exploration_actions()
+        assert Action.RIGHT in trial.exploration_actions()
+        assert trial.revisits == 0
 
 
 def test_ai_watch_cli_allows_manual_moves_only_while_paused(
