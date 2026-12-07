@@ -14,6 +14,7 @@ from torch.nn import functional as functional
 from torch.utils.data import DataLoader
 
 from data.dataset import StateCodec, TransitionDataset
+from models.checkpoint import load_training_checkpoint, save_training_checkpoint
 
 
 class StateMLP(nn.Module):
@@ -107,8 +108,23 @@ def train_model(
     config: TrainingConfig,
     *,
     device: str | torch.device = "cpu",
+    checkpoint_path: str | Path | None = None,
+    resume_from: str | Path | None = None,
 ) -> TrainingResult:
-    """Train deterministically and restore the best validation checkpoint."""
+    """Train deterministically and restore the best validation checkpoint.
+
+    Two optional hooks connect the full training checkpoint support from
+    ``models.checkpoint`` without changing the default behaviour:
+
+    - ``resume_from``: restore model, optimizer, and RNG state from a
+      training checkpoint before the loop starts, and skip the epochs it
+      already completed.  (The DataLoader shuffle generator is re-seeded
+      from ``config.seed`` as before, so a resumed run is not bit-identical
+      to an uninterrupted one.)
+    - ``checkpoint_path``: after training, save a training checkpoint
+      (model, optimizer, RNG state, epoch count) to this path.  This is in
+      addition to the inference checkpoint written by ``save_checkpoint``.
+    """
 
     config.validate()
     device = torch.device(device)
@@ -127,14 +143,21 @@ def train_model(
         lr=config.learning_rate,
         weight_decay=config.weight_decay,
     )
+    start_epoch = 0
+    if resume_from is not None:
+        restored = load_training_checkpoint(
+            resume_from, model, optimizer=optimizer, map_location=device
+        )
+        start_epoch = int(restored["epoch"] or 0)
+        model.to(device)
 
     train_history: list[float] = []
     validation_history: list[float] = []
     best_loss = float("inf")
-    best_epoch = 0
+    best_epoch = start_epoch
     best_state: dict[str, torch.Tensor] | None = None
 
-    for epoch in range(config.epochs):
+    for epoch in range(start_epoch, config.epochs):
         model.train()
         total_loss = 0.0
         total_values = 0
@@ -167,6 +190,14 @@ def train_model(
 
     if best_state is not None:
         model.load_state_dict(best_state)
+    if checkpoint_path is not None:
+        save_training_checkpoint(
+            checkpoint_path,
+            model,
+            optimizer=optimizer,
+            epoch=config.epochs,
+            extra={"training_config": asdict(config), "best_epoch": best_epoch},
+        )
     return TrainingResult(tuple(train_history), tuple(validation_history), best_epoch)
 
 

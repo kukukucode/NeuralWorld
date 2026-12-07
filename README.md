@@ -36,6 +36,8 @@ pytest                                     # テスト
 
 学習設定は `configs/state_mlp.toml`。学習結果は `artifacts/v0.2/`、連続予測の数値とグラフは `artifacts/v0.3/` に保存されます。初回は先に学習コマンドを実行してください。評価はテスト用エピソードの同じ開始地点を使い、最大512件（全件は `--max-windows 0`）で比較します。
 
+`experiments.one_step` の実行ごとに、設定・seed・主要指標・時刻・gitコミットハッシュ（取得できた場合）が実験台帳 `artifacts/v0.2/experiment_log.jsonl` に1行ずつ追記されます（`--ledger` で保存先を変更できます）。読み戻しは `experiments.tracking.ExperimentLedger` / `load_records` を使います。また、`train_model` には任意の `checkpoint_path` / `resume_from` を渡せます。モデルだけでなく optimizer と RNG 状態まで保存する学習用チェックポイント（`models.checkpoint` の `save_training_checkpoint` / `load_training_checkpoint`）で、学習の途中再開に使えます。推論用の従来チェックポイント形式は変わりません。
+
 行動計画では、観測した壁を避けたゴールまでの距離で予測を採点し、最初の一手を実行するたびに計画を立て直します。既存3マップで同じseedと手数上限を使い、ランダム操作と1・5・10手先の計画を比較します。到達率・成功時の平均手数・衝突率などは `artifacts/v0.4/metrics.json` に保存されます。
 
 連続予測はPythonから使えます（先に上記の学習コマンドを実行）。
