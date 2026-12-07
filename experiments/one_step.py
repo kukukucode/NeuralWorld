@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import tomllib
 from pathlib import Path
@@ -20,6 +21,36 @@ from models.state_mlp import (
     save_checkpoint,
     train_model,
 )
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _check_reused_dataset_matches_config(
+    dataset_config: dict[str, Any], metadata: dict[str, Any], dataset_path: Path
+) -> None:
+    """Reject a reused dataset whose stored metadata contradicts the config.
+
+    Only ``episodes`` and ``seed`` are stored in the NPZ metadata, so only
+    those can be checked; the recorded SHA-256 hash covers the rest of the
+    file's contents.
+    """
+
+    mismatches = [
+        f"{key}: config={dataset_config[key]!r} dataset={metadata[key]!r}"
+        for key in ("episodes", "seed")
+        if key in dataset_config and key in metadata and dataset_config[key] != metadata[key]
+    ]
+    if mismatches:
+        raise ValueError(
+            f"existing dataset at {dataset_path} does not match the config "
+            f"({'; '.join(mismatches)}); pass regenerate=True to replace it"
+        )
 
 
 def run_experiment(
@@ -47,10 +78,17 @@ def run_experiment(
     model_config = config["model"]
     training_config = TrainingConfig(**config["training"])
     dataset_path = output_dir / "transitions.npz"
-    if regenerate or not dataset_path.exists():
+    dataset_reused = not regenerate and dataset_path.exists()
+    if not dataset_reused:
         generate_dataset(dataset_path, **dataset_config)
 
     bundle = load_dataset(dataset_path)
+    if dataset_reused:
+        # NW-03: the ledger must describe the data actually loaded, not
+        # just the current config file.  Verify the checkable metadata
+        # fields and record the actual metadata + file hash below.
+        _check_reused_dataset_matches_config(dataset_config, bundle.metadata, dataset_path)
+    dataset_sha256 = _file_sha256(dataset_path)
     torch.manual_seed(training_config.seed)
     model = StateMLP(
         bundle.codec.state_size,
@@ -73,6 +111,8 @@ def run_experiment(
     result: dict[str, Any] = {
         "version": "0.2.0",
         "dataset": bundle.metadata,
+        "dataset_sha256": dataset_sha256,
+        "dataset_reused": dataset_reused,
         "splits": {
             "train": len(bundle.train),
             "validation": len(bundle.validation),
@@ -98,7 +138,14 @@ def run_experiment(
         },
         seed=training_config.seed,
         metrics={"training": result["training"], "test": test_metrics},
-        extra={"version": result["version"], "checkpoint": str(checkpoint_path)},
+        extra={
+            "version": result["version"],
+            "checkpoint": str(checkpoint_path),
+            # NW-03: what was actually loaded, regardless of the config.
+            "dataset_actual": bundle.metadata,
+            "dataset_sha256": dataset_sha256,
+            "dataset_reused": dataset_reused,
+        },
     )
     result["experiment_log"] = str(ledger.path)
     result["git_commit"] = record.git_commit

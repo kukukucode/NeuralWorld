@@ -125,3 +125,93 @@ def test_train_model_checkpoint_hook_and_resume(tmp_path: Path) -> None:
     assert resumed.train_loss == ()
     for expected, actual in zip(model.parameters(), resumed_model.parameters()):
         torch.testing.assert_close(expected, actual)
+
+
+def test_resumed_training_matches_uninterrupted_run(tmp_path: Path) -> None:
+    """NW-05: interruption + resume + further training == uninterrupted.
+
+    Compares full loss histories and final (best-restored) weights between
+    a single 4-epoch run and a 2-epoch run resumed for 2 more epochs.  This
+    only holds if the optimizer state, the global RNG state, the
+    DataLoader generator state (NW-04), and the best tracker (NW-02) all
+    survive the checkpoint round trip.
+    """
+
+    dataset = make_identity_dataset()
+    full_config = TrainingConfig(epochs=4, batch_size=32, learning_rate=0.01, seed=11)
+
+    uninterrupted_model = make_model()
+    uninterrupted = train_model(
+        uninterrupted_model, dataset, dataset, full_config
+    )
+
+    checkpoint = tmp_path / "interrupt.pt"
+    first_model = make_model()
+    first = train_model(
+        first_model,
+        dataset,
+        dataset,
+        TrainingConfig(epochs=2, batch_size=32, learning_rate=0.01, seed=11),
+        checkpoint_path=checkpoint,
+    )
+    resumed_model = make_model()
+    resumed = train_model(
+        resumed_model, dataset, dataset, full_config, resume_from=checkpoint
+    )
+
+    assert len(resumed.train_loss) == 2
+    assert first.train_loss + resumed.train_loss == uninterrupted.train_loss
+    assert (
+        first.validation_loss + resumed.validation_loss
+        == uninterrupted.validation_loss
+    )
+    assert resumed.best_epoch == uninterrupted.best_epoch
+    for expected, actual in zip(
+        uninterrupted_model.parameters(), resumed_model.parameters()
+    ):
+        torch.testing.assert_close(expected, actual)
+
+
+def test_training_checkpoint_separates_best_and_final_weights(
+    tmp_path: Path,
+) -> None:
+    """NW-01/NW-02: checkpoint model = final epoch, best kept separately.
+
+    With lr=0.3 the validation loss is best at epoch 0 and worse later, so
+    the best and final weights genuinely differ (verified precondition).
+    """
+
+    dataset = make_identity_dataset()
+    checkpoint = tmp_path / "separated.pt"
+    model = make_model()
+    config = TrainingConfig(epochs=4, batch_size=32, learning_rate=0.3, seed=11)
+    result = train_model(model, dataset, dataset, config, checkpoint_path=checkpoint)
+    assert result.best_epoch == 0
+    assert result.validation_loss[0] == min(result.validation_loss)
+
+    holder = make_model()
+    info = load_training_checkpoint(checkpoint, holder)
+    extra = info["extra"]
+    assert extra["best_epoch"] == 0
+    assert extra["best_loss"] == result.validation_loss[0]
+    # The returned model carries the best weights...
+    for expected, actual in zip(extra["best_state"].values(), model.parameters()):
+        torch.testing.assert_close(expected, actual)
+    # ...while the checkpoint's own model_state is the final epoch's
+    # weights, which differ from the best ones.
+    final_state = holder.state_dict()
+    assert any(
+        not torch.equal(final_state[name], best)
+        for name, best in extra["best_state"].items()
+    )
+
+    # NW-02: resuming (even with no epochs left to run) restores the best
+    # tracker and returns the best weights, not the final ones.
+    resumed_model = make_model()
+    resumed = train_model(
+        resumed_model, dataset, dataset, config, resume_from=checkpoint
+    )
+    assert resumed.train_loss == ()
+    assert resumed.best_epoch == 0
+    for expected, actual in zip(model.parameters(), resumed_model.parameters()):
+        torch.testing.assert_close(expected, actual)

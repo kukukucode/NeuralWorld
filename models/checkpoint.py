@@ -128,6 +128,10 @@ def load_training_checkpoint(
     Only load checkpoint files you trust (see the module docstring).
     """
 
+    # weights_only=False is deliberate and required: checkpoints carry
+    # optimizer state, RNG state, and caller extras (e.g. best weights and
+    # the DataLoader generator state saved by train_model), which the
+    # weights-only unpickler rejects.  Only load files you trust.
     checkpoint = torch.load(path, map_location=map_location, weights_only=False)
     if checkpoint.get("format_version") != FORMAT_VERSION:
         raise ValueError(
