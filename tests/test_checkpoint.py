@@ -215,3 +215,26 @@ def test_training_checkpoint_separates_best_and_final_weights(
     assert resumed.best_epoch == 0
     for expected, actual in zip(model.parameters(), resumed_model.parameters()):
         torch.testing.assert_close(expected, actual)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_training_checkpoint_restores_rng_and_resumes(tmp_path: Path) -> None:
+    device = torch.device("cuda")
+    dataset = make_identity_dataset()
+    model = make_model().to(device)
+    path = tmp_path / "cuda.pt"
+    first = TrainingConfig(epochs=1, batch_size=32, learning_rate=0.01, seed=11)
+    train_model(model, dataset, dataset, first, device=device, checkpoint_path=path)
+    expected_cpu = torch.rand(4)
+    expected_cuda = torch.rand(4, device=device)
+    restored_model = make_model().to(device)
+    info = load_training_checkpoint(path, restored_model, map_location=device)
+    assert info["rng_restored"]
+    torch.testing.assert_close(torch.rand(4), expected_cpu, rtol=0, atol=0)
+    torch.testing.assert_close(torch.rand(4, device=device), expected_cuda, rtol=0, atol=0)
+    resumed = train_model(
+        restored_model, dataset, dataset,
+        TrainingConfig(epochs=2, batch_size=32, learning_rate=0.01, seed=11),
+        device=device, resume_from=path,
+    )
+    assert len(resumed.train_loss) == 1

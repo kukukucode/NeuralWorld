@@ -178,7 +178,7 @@ def train_model(
             best_state = deepcopy(extra["best_state"])
         generator_state = extra.get("dataloader_generator_state")
         if generator_state is not None:
-            generator.set_state(generator_state)
+            generator.set_state(generator_state.cpu())
 
     for epoch in range(start_epoch, config.epochs):
         model.train()

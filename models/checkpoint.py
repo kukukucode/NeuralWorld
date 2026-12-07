@@ -59,9 +59,11 @@ def restore_rng_state(state: dict[str, Any]) -> None:
     """Restore a snapshot taken by :func:`capture_rng_state`."""
 
     if "torch" in state:
-        torch.set_rng_state(state["torch"])
+        # torch.load(map_location=...) also moves saved RNG tensors; RNG
+        # setters require CPU ByteTensors even when the model is on CUDA.
+        torch.set_rng_state(state["torch"].cpu())
     if "torch_cuda" in state and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["torch_cuda"])
+        torch.cuda.set_rng_state_all([value.cpu() for value in state["torch_cuda"]])
     if "numpy" in state:
         numpy_state = state["numpy"]
         np.random.set_state(
