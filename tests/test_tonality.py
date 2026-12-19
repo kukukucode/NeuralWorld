@@ -1,4 +1,5 @@
 import wave
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -12,12 +13,19 @@ from experiments.tonality import (
     TRAIN_PHRASES,
     main,
     render_phrase,
+    validate_split,
 )
 
 
 def test_holdout_uses_new_melodies_keys_and_matched_harmonizations() -> None:
     assert {phrase.melody for phrase in TRAIN_PHRASES}.isdisjoint(phrase.melody for phrase in TEST_PHRASES)
     assert set(TRAIN_KEYS).isdisjoint(TEST_KEYS)
+    example = TRAIN_PHRASES[0]
+    transposed = replace(example, name="renamed", bpm=120, melody=tuple(note + 2 for note in example.melody))
+    with pytest.raises(ValueError, match="different melodies"):
+        validate_split(TRAIN_PHRASES, (transposed,), TRAIN_KEYS, TEST_KEYS)
+    with pytest.raises(ValueError, match="different keys"):
+        validate_split(TRAIN_PHRASES, TEST_PHRASES, TRAIN_KEYS, TRAIN_KEYS)
     for phrase in TEST_PHRASES:
         key = TEST_KEYS[0]
         major = render_phrase(phrase, key, "major")
