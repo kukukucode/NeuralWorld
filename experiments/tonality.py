@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import wave
 from dataclasses import dataclass
+from importlib.resources import files
 from pathlib import Path
 
 import numpy as np
@@ -13,8 +15,6 @@ from music.tonality import MODES, Mode, ModeClassifier, pitch_profile
 
 SAMPLE_RATE = 16000
 PITCH_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
-TRAIN_KEYS = (0, 2, 5, 7, 10)
-TEST_KEYS = (1, 4, 8, 11)
 
 
 # Four two-beat bars. The melody uses pitches shared by the parallel modes.
@@ -27,20 +27,32 @@ class Phrase:
     melody: tuple[int, ...]
 
 
-TRAIN_PHRASES = (
-    Phrase("practice-01", 100, ("I", "IV", "V"), (0, 2, 7, 5, 5, 7, 12, 7, 7, 5, 2, 7, 12, 7, 2, 0)),
-    Phrase("practice-02", 112, ("I", "I", "V"), (7, 7, 5, 2, 0, 5, 7, 12, 7, 2, 5, 7, 7, 5, 2, 0)),
-    Phrase("practice-03", 94, ("I", "V", "IV"), (12, 7, 5, 7, 7, 2, 5, 7, 5, 12, 7, 5, 7, 2, 0, 0)),
-    Phrase("practice-04", 106, ("I", "IV", "V"), (0, 0, 7, 12, 12, 7, 5, 7, 2, 5, 7, 2, 0, 2, 7, 0)),
-    Phrase("practice-05", 118, ("I", "V", "IV"), (7, 12, 7, 2, 2, 7, 5, 2, 5, 7, 5, 12, 12, 7, 5, 0)),
-    Phrase("practice-06", 88, ("I", "I", "V"), (12, 12, 7, 5, 7, 2, 0, 7, 7, 7, 2, 7, 5, 2, 0, 0)),
-)
-TEST_PHRASES = (
-    Phrase("test-01", 91, ("IV", "I", "V"), (5, 12, 5, 7, 7, 5, 2, 0, 2, 7, 12, 7, 12, 5, 2, 0)),
-    Phrase("test-02", 114, ("I", "IV", "I"), (0, 7, 0, 2, 5, 12, 7, 5, 7, 12, 12, 7, 5, 7, 2, 0)),
-    Phrase("test-03", 103, ("V", "IV", "I"), (7, 5, 7, 2, 12, 5, 7, 12, 0, 2, 7, 0, 7, 2, 0, 0)),
-    Phrase("test-04", 98, ("IV", "I", "V"), (12, 12, 7, 5, 0, 7, 5, 2, 7, 2, 7, 7, 12, 7, 0, 0)),
-)
+def _load_corpus(split: str) -> tuple[tuple[int, ...], tuple[Phrase, ...]]:
+    data = json.loads(files("music").joinpath(f"tonality_{split}.json").read_text(encoding="utf-8"))
+    phrases = tuple(
+        Phrase(item["name"], item["bpm"], tuple(item["harmony"]), tuple(item["melody"]))
+        for item in data["phrases"]
+    )
+    return tuple(data["keys"]), phrases
+
+
+TRAIN_KEYS, TRAIN_PHRASES = _load_corpus("practice")
+TEST_KEYS, TEST_PHRASES = _load_corpus("holdout")
+
+
+def validate_split(
+    practice: tuple[Phrase, ...], holdout: tuple[Phrase, ...],
+    practice_keys: tuple[int, ...], holdout_keys: tuple[int, ...],
+) -> None:
+    offsets = {tuple(note - phrase.melody[0] for note in phrase.melody) for phrase in practice}
+    names = {phrase.name for phrase in practice}
+    if any(
+        phrase.name in names or tuple(note - phrase.melody[0] for note in phrase.melody) in offsets
+        for phrase in holdout
+    ):
+        raise ValueError("Practice and holdout must use different melodies, including transpositions.")
+    if set(practice_keys).intersection(holdout_keys):
+        raise ValueError("Practice and holdout must use different keys.")
 
 
 def _add_note(track: np.ndarray, pitch: int, start: int, stop: int, gain: float) -> None:
@@ -82,6 +94,7 @@ def main() -> None:
     parser.add_argument("--wav-out", type=Path, help="Save the held-out audio as WAV files")
     args = parser.parse_args()
 
+    validate_split(TRAIN_PHRASES, TEST_PHRASES, TRAIN_KEYS, TEST_KEYS)
     examples = [
         (pitch_profile(render_phrase(phrase, key, mode), SAMPLE_RATE), mode)
         for phrase in TRAIN_PHRASES
