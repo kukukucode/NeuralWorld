@@ -31,6 +31,8 @@ h1, h2, h3, p, dl, dd { margin: 0; }
 .shell { width: min(1120px, calc(100% - 80px)); margin-inline: auto; }
 .topbar { border-bottom: 1px solid #29374a; }
 .brand { display: flex; align-items: center; gap: 12px; height: 65px; font-weight: 750; letter-spacing: 0.02em; }
+.local-jump { margin-inline-start: auto; color: var(--mint); font-size: .875rem; text-underline-offset: 4px; }
+.local-jump:focus-visible, .file-picker input:focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; }
 .brand-icon {
   width: 30px;
   height: 30px;
@@ -110,6 +112,43 @@ main { padding: 50px 0 64px; }
 .error { margin-top: 10px; color: #ffb5bc; font-size: .875rem; }
 
 .results { margin-top: 20px; }
+.local-audio { margin-top: 20px; scroll-margin-top: 18px; }
+.local-audio-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.local-audio-header p { margin-top: 5px; }
+.local-score { display: grid; justify-items: end; gap: 0; text-align: right; flex-shrink: 0; }
+.local-score strong { color: var(--mint); font-size: 2rem; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.file-picker { display: grid; gap: 6px; max-width: 32rem; margin-top: 16px; color: var(--muted); font-size: .875rem; }
+.file-picker input {
+  width: 100%;
+  font: inherit;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--inset);
+  color: var(--muted);
+}
+.file-picker input::file-selector-button {
+  border: 0;
+  border-radius: 5px;
+  padding: 8px 10px;
+  margin-inline-end: 8px;
+  background: var(--mint);
+  color: #0c221e;
+  font-weight: 650;
+  cursor: pointer;
+}
+.file-picker input:disabled { opacity: .65; }
+.local-note { margin-top: 10px; }
+.audio-filename, .audio-file-error { max-width: 24rem; white-space: normal; overflow-wrap: anywhere; }
+.audio-file-error { display: block; color: #ffb5bc; font-size: .875rem; }
+.audio-table { min-width: 34rem; }
+.audio-table select {
+  background: var(--inset);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px 8px;
+}
 .table-scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; margin-top: 12px; font-size: .9rem; }
 th, td { border-bottom: 1px solid var(--border); padding: 6px 8px; text-align: left; white-space: nowrap; }

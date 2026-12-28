@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { modes, renderPhrase, sampleRate, type Mode } from "../lib/audio";
 import { holdout, holdoutCount, keyNames, practiceCount, type Results, type WorkerResponse } from "../lib/experiment";
+import LocalAudioEvaluation from "./local-audio-evaluation";
 
 const modeLabel: Record<Mode, string> = { major: "長調", minor: "短調" };
 type Track = Mode | "melody";
@@ -143,7 +144,10 @@ export default function TonalityLab() {
   return (
     <>
       <header className="topbar">
-        <div className="shell brand"><span className="brand-icon" aria-hidden="true"><i /><i /><i /></span>NeuralWorld</div>
+        <div className="shell brand">
+          <span className="brand-icon" aria-hidden="true"><i /><i /><i /></span>NeuralWorld
+          <a className="local-jump" href="#local-audio">手元の音源を評価</a>
+        </div>
       </header>
       <main className="shell">
         <section className="heading">
@@ -214,6 +218,7 @@ export default function TonalityLab() {
             <p className="experiment-note">練習は{practiceCount}音源。評価には別の旋律と主音を使います。</p>
           </aside>
         </div>
+        <LocalAudioEvaluation />
         {results && (
           <section className="panel results" aria-labelledby="details-title">
             <h2 id="details-title">評価曲ごとの判定</h2>
