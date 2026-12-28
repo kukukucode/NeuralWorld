@@ -1,8 +1,8 @@
 import practiceData from "../../music/tonality_practice.json";
 import holdoutData from "../../music/tonality_holdout.json";
-import { modes, pitchProfile, renderPhrase, unitVector, type Mode, type Phrase } from "./audio";
+import { modes, renderPhrase, type Mode, type Phrase } from "./audio";
+import type { Classifier, Corpus, Progress } from "./classifier";
 
-type Corpus = { keys: readonly number[]; phrases: readonly Phrase[] };
 export const practice: Corpus = practiceData;
 export const holdout: Corpus = holdoutData;
 export const keyNames = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
@@ -19,32 +19,6 @@ export function assertDisjoint(training: Corpus, evaluation: Corpus) {
   if (evaluation.keys.some((key) => training.keys.includes(key))) {
     throw new Error("練習用と評価用に同じ主音が含まれています。");
   }
-}
-
-type Classifier = (waveform: Float32Array) => Mode;
-type Progress = (done: number, total: number) => void;
-
-export function fit(training: Corpus, progress?: Progress): Classifier {
-  const profiles: Record<Mode, Float64Array> = { major: new Float64Array(12), minor: new Float64Array(12) };
-  let done = 0;
-  const total = training.phrases.length * training.keys.length * modes.length;
-  for (const phrase of training.phrases) {
-    for (const key of training.keys) {
-      for (const mode of modes) {
-        const profile = pitchProfile(renderPhrase(phrase, key, mode));
-        profile.forEach((value, i) => { profiles[mode][i] += value; });
-      }
-      done += modes.length;
-      progress?.(done, total);
-    }
-  }
-  const major = unitVector(profiles.major);
-  const minor = unitVector(profiles.minor);
-  return (waveform) => {
-    const chroma = pitchProfile(waveform);
-    const score = chroma.reduce((sum, value, i) => sum + value * (major[i] - minor[i]), 0);
-    return score >= 0 ? "major" : "minor";
-  };
 }
 
 export type Row = { phrase: string; key: number; major: Mode; minor: Mode; melody: Mode };

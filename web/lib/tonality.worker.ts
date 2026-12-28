@@ -1,4 +1,5 @@
-import { assertDisjoint, evaluate, fit, holdout, practice, type WorkerResponse } from "./experiment";
+import { fit } from "./classifier";
+import { assertDisjoint, evaluate, holdout, practice, type WorkerResponse } from "./experiment";
 
 function send(response: WorkerResponse) {
   self.postMessage(response);
