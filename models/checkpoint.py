@@ -95,21 +95,29 @@ def save_training_checkpoint(
     extra: dict[str, Any] | None = None,
     include_rng: bool = True,
 ) -> Path:
-    """Save model, optimizer, epoch, extras, and (by default) RNG state."""
+    """Save model, optimizer, epoch, extras, and (by default) RNG state.
+
+    The payload is written to a temporary file next to ``path`` and then
+    atomically replaced, so an interrupted or failed save leaves any
+    previously valid checkpoint intact.
+    """
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "format_version": FORMAT_VERSION,
-            "model_state": model.state_dict(),
-            "optimizer_state": optimizer.state_dict() if optimizer is not None else None,
-            "epoch": epoch,
-            "extra": dict(extra or {}),
-            "rng_state": capture_rng_state() if include_rng else None,
-        },
-        path,
-    )
+    payload = {
+        "format_version": FORMAT_VERSION,
+        "model_state": model.state_dict(),
+        "optimizer_state": optimizer.state_dict() if optimizer is not None else None,
+        "epoch": epoch,
+        "extra": dict(extra or {}),
+        "rng_state": capture_rng_state() if include_rng else None,
+    }
+    temp_path = path.with_name(path.name + ".tmp")
+    try:
+        torch.save(payload, temp_path)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return path
 
 

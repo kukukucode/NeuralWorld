@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
+import models.state_mlp as state_mlp_module
 from data.dataset import TransitionDataset
 from models.checkpoint import (
     capture_rng_state,
@@ -215,6 +217,201 @@ def test_training_checkpoint_separates_best_and_final_weights(
     assert resumed.best_epoch == 0
     for expected, actual in zip(model.parameters(), resumed_model.parameters()):
         torch.testing.assert_close(expected, actual)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "field_name"),
+    [
+        ({"learning_rate": 0.5}, "learning_rate"),
+        ({"batch_size": 16}, "batch_size"),
+        ({"weight_decay": 0.1}, "weight_decay"),
+        ({"seed": 12}, "seed"),
+    ],
+)
+def test_resume_rejects_changed_training_settings(
+    tmp_path: Path, overrides: dict[str, object], field_name: str
+) -> None:
+    dataset = make_identity_dataset()
+    config = TrainingConfig(epochs=1, batch_size=32, learning_rate=0.01, seed=11)
+    checkpoint = tmp_path / "base.pt"
+    train_model(make_model(), dataset, dataset, config, checkpoint_path=checkpoint)
+
+    changed = replace(config, epochs=2, **overrides)
+    with pytest.raises(ValueError, match=field_name):
+        train_model(
+            make_model(), dataset, dataset, changed, resume_from=checkpoint,
+        )
+
+
+def test_resume_rejects_shrinking_below_checkpoint_epoch(tmp_path: Path) -> None:
+    dataset = make_identity_dataset()
+    config = TrainingConfig(epochs=2, batch_size=32, learning_rate=0.01, seed=11)
+    checkpoint = tmp_path / "base.pt"
+    train_model(make_model(), dataset, dataset, config, checkpoint_path=checkpoint)
+
+    with pytest.raises(ValueError, match="exceeds config.epochs"):
+        train_model(
+            make_model(),
+            dataset,
+            dataset,
+            replace(config, epochs=1),
+            resume_from=checkpoint,
+        )
+
+
+def test_resume_same_config_saves_effective_optimizer_settings(
+    tmp_path: Path,
+) -> None:
+    dataset = make_identity_dataset()
+    config = TrainingConfig(
+        epochs=2,
+        batch_size=32,
+        learning_rate=0.02,
+        weight_decay=0.03,
+        seed=11,
+    )
+    checkpoint = tmp_path / "first.pt"
+    train_model(make_model(), dataset, dataset, config, checkpoint_path=checkpoint)
+
+    resumed_checkpoint = tmp_path / "resumed.pt"
+    result = train_model(
+        make_model(),
+        dataset,
+        dataset,
+        replace(config, epochs=3),
+        resume_from=checkpoint,
+        checkpoint_path=resumed_checkpoint,
+    )
+    assert len(result.train_loss) == 1
+
+    holder = make_model()
+    holder_optimizer = torch.optim.Adam(
+        holder.parameters(), lr=999.0, weight_decay=999.0
+    )
+    info = load_training_checkpoint(
+        resumed_checkpoint, holder, optimizer=holder_optimizer
+    )
+    assert info["extra"]["training_config"]["learning_rate"] == 0.02
+    assert info["extra"]["training_config"]["weight_decay"] == 0.03
+    for group in holder_optimizer.param_groups:
+        assert group["lr"] == 0.02
+        assert group["weight_decay"] == 0.03
+
+
+def test_resume_applies_config_over_stale_saved_optimizer_lr(
+    tmp_path: Path,
+) -> None:
+    dataset = make_identity_dataset()
+    config = TrainingConfig(epochs=1, batch_size=32, learning_rate=0.01, seed=11)
+    checkpoint = tmp_path / "stale.pt"
+    train_model(make_model(), dataset, dataset, config, checkpoint_path=checkpoint)
+
+    # Simulate a checkpoint produced by the old bug: the recorded config
+    # claims lr=0.5 while the saved optimizer still carries lr=0.01.
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    payload["extra"]["training_config"]["learning_rate"] = 0.5
+    torch.save(payload, checkpoint)
+
+    resumed_checkpoint = tmp_path / "resumed.pt"
+    resumed = train_model(
+        make_model(),
+        dataset,
+        dataset,
+        replace(config, epochs=2, learning_rate=0.5),
+        resume_from=checkpoint,
+        checkpoint_path=resumed_checkpoint,
+    )
+    assert len(resumed.train_loss) == 1
+    saved = torch.load(resumed_checkpoint, map_location="cpu", weights_only=False)
+    assert saved["extra"]["training_config"]["learning_rate"] == 0.5
+    for group in saved["optimizer_state"]["param_groups"]:
+        assert group["lr"] == 0.5
+
+
+def test_failed_checkpoint_save_preserves_existing_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkpoint = tmp_path / "training.pt"
+    model = make_model()
+    save_training_checkpoint(checkpoint, model, epoch=1, extra={"note": "valid"})
+    original_bytes = checkpoint.read_bytes()
+
+    def failing_save(payload: object, target: object, *args: object, **kwargs: object) -> None:
+        Path(target).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(torch, "save", failing_save)
+    with pytest.raises(OSError, match="disk full"):
+        save_training_checkpoint(checkpoint, model, epoch=2, extra={"note": "new"})
+
+    assert checkpoint.read_bytes() == original_bytes
+    assert not (tmp_path / "training.pt.tmp").exists()
+    info = load_training_checkpoint(checkpoint, make_model())
+    assert info["epoch"] == 1
+    assert info["extra"] == {"note": "valid"}
+
+
+def test_periodic_checkpoint_resumes_from_last_saved_epoch_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset = make_identity_dataset()
+    config = TrainingConfig(epochs=5, batch_size=32, learning_rate=0.01, seed=11)
+    uninterrupted_model = make_model()
+    uninterrupted = train_model(uninterrupted_model, dataset, dataset, config)
+
+    checkpoint = tmp_path / "periodic.pt"
+    original_mean_loss = state_mlp_module._mean_loss
+    calls = 0
+
+    def interrupting_mean_loss(*args: object, **kwargs: object) -> float:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise RuntimeError("simulated interruption")
+        return original_mean_loss(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state_mlp_module, "_mean_loss", interrupting_mean_loss)
+        with pytest.raises(RuntimeError, match="simulated interruption"):
+            train_model(
+                make_model(),
+                dataset,
+                dataset,
+                config,
+                checkpoint_path=checkpoint,
+                checkpoint_every_epochs=2,
+            )
+
+    info = load_training_checkpoint(checkpoint, make_model())
+    assert info["epoch"] == 2
+
+    resumed_model = make_model()
+    resumed = train_model(
+        resumed_model, dataset, dataset, config, resume_from=checkpoint
+    )
+    assert resumed.train_loss == uninterrupted.train_loss[2:]
+    assert resumed.validation_loss == uninterrupted.validation_loss[2:]
+    assert resumed.best_epoch == uninterrupted.best_epoch
+    for expected, actual in zip(
+        uninterrupted_model.parameters(), resumed_model.parameters()
+    ):
+        torch.testing.assert_close(expected, actual)
+
+
+def test_final_epoch_checkpoint_is_saved_off_interval(tmp_path: Path) -> None:
+    dataset = make_identity_dataset()
+    config = TrainingConfig(epochs=3, batch_size=32, learning_rate=0.01, seed=11)
+    checkpoint = tmp_path / "final.pt"
+    train_model(
+        make_model(),
+        dataset,
+        dataset,
+        config,
+        checkpoint_path=checkpoint,
+        checkpoint_every_epochs=2,
+    )
+    info = load_training_checkpoint(checkpoint, make_model())
+    assert info["epoch"] == 3
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
