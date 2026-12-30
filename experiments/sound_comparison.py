@@ -61,6 +61,7 @@ LABELS = {
     "explorer": "Explorer without audio",
     "explorer_with_hint": "Explorer + route hints",
 }
+MODEL_CONDITIONS = frozenset({"model", "model_with_hint", "model_with_audio"})
 
 
 @dataclass
@@ -148,6 +149,11 @@ class Comparison:
             raise ValueError("large boards use the standard generated maze")
         self.watch = watch
         self.audio_hints = audio_hints
+        # The trained model predicts only player/box positions and treats
+        # walls as static, while switch-maze doors change with the box.
+        self.model_planner_enabled = (
+            maze_size == 9 and use_model and self.maze_kind != "switch_maze"
+        )
         if self.maze_kind == "switch_maze":
             layout = switch_maze(seed)
         elif self.maze_kind == "standard":
@@ -156,7 +162,7 @@ class Comparison:
             layout = generate_box_maze(seed, hard=self.maze_kind == "box_puzzle")
         conditions = (control, "hint")
         if watch:
-            baseline = "model" if maze_size == 9 and use_model else "explorer"
+            baseline = "model" if self.model_planner_enabled else "explorer"
             if audio_hints is None:
                 conditions = (baseline, "model_with_hint" if baseline == "model" else "explorer_with_hint")
             else:
@@ -216,10 +222,16 @@ class Comparison:
                     continue
             if trial.condition in ("audio_learner", "explorer", "explorer_with_hint"):
                 action = options[int(rng.integers(len(options)))]
-            else:
+            elif trial.condition in MODEL_CONDITIONS:
+                if self.maze_kind == "switch_maze":
+                    raise RuntimeError(
+                        "switch-maze walls change dynamically; the static-wall model planner cannot be used"
+                    )
                 assert planner is not None
                 observation = env.state.observation(width=env.width, height=env.height)
                 action = planner.select_action(observation, rng, first_actions=options)
+            else:
+                raise ValueError(f"unsupported watch condition: {trial.condition}")
             if cues is not None:
                 cue = cues[action]
             elif trial.condition in ("model_with_hint", "explorer_with_hint"):
@@ -405,7 +417,7 @@ def main() -> None:
     )
 
     planner = None
-    if args.watch and not large and not args.from_scratch:
+    if args.watch and not large and not args.from_scratch and maze_kind != "switch_maze":
         try:
             planner = _load_planner(args.checkpoint)
         except FileNotFoundError as exc:
@@ -456,13 +468,17 @@ def main() -> None:
                 active_sounds = {cue: pygame.sndarray.make_sound(pcm) for cue, pcm in result.waveforms.items()}
                 break
             channel.stop()
-            if selected.maze_size == 9 and not tried_learning_checkpoint:
+            if selected.maze_size == 9 and selected.maze_kind != "switch_maze" and not tried_learning_checkpoint:
                 tried_learning_checkpoint = True
                 try:
                     learning_planner = _load_planner(args.checkpoint)
                 except (OSError, TypeError, ValueError, RuntimeError) as exc:
                     print(f"Using a baseline explorer: {exc}", file=sys.stderr)
-            planner = learning_planner if selected.maze_size == 9 else None
+            planner = (
+                learning_planner
+                if selected.maze_size == 9 and selected.maze_kind != "switch_maze"
+                else None
+            )
             pygame.display.set_caption(comparison_caption)
             return selected
 
@@ -564,7 +580,7 @@ def main() -> None:
                 if not saved:
                     result = pair.result()
                     if result is not None:
-                        if planner is not None:
+                        if planner is not None and pair.model_planner_enabled:
                             result["checkpoint"] = str(args.checkpoint)
                         log.write(json.dumps(result) + "\n")
                         log.flush()

@@ -68,7 +68,7 @@ def test_visible_practice_begins_empty_and_scores_only_held_out_choices(swapped:
     assert all(0 <= score <= 1 for score in practice.audio.practice_scores)
 
 
-def test_from_scratch_right_side_uses_audio_without_calling_the_world_model() -> None:
+def test_switch_maze_audio_learner_does_not_call_the_static_wall_model() -> None:
     practice = AudioPractice(44100, 1, seed=0, swapped=False)
     for _ in range(8):
         practice.step()
@@ -85,9 +85,10 @@ def test_from_scratch_right_side_uses_audio_without_calling_the_world_model() ->
                       maze_kind="switch_maze", audio_hints=practice.audio)
     for _ in range(24):
         pair.advance_ai(planner)
-    assert planner.calls == 24
+    assert planner.calls == 0
     result = pair.result()
     assert result is not None
+    assert set(result["conditions"]) == {"explorer", "audio_learner"}
     assert result["conditions"]["audio_learner"]["outcome"] == "goal"
     assert result["audio_learning"]["held_out_goal_probability"] == practice.audio.practice_scores
     assert result["audio_learning"]["practice_root_midi"] == PRACTICE_ROOTS
