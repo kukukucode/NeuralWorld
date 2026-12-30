@@ -10,6 +10,19 @@ from models.state_mlp import StateMLP, TrainingConfig, save_checkpoint
 from planning import RandomShootingPlanner
 
 
+def test_switch_maze_watch_rejects_static_planner_before_loading_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("sys.argv", [
+        "neuralworld-play", "--watch", "--layout", "switch-maze",
+        "--watch-checkpoint", str(tmp_path / "missing.pt"),
+    ])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "experiments.sound_comparison --watch --switch-maze" in capsys.readouterr().err
+
+
 def test_watch_plays_without_input_and_can_pause_and_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
