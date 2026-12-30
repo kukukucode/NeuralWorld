@@ -249,12 +249,121 @@ def test_ai_watch_cli_allows_manual_moves_only_while_paused(
     result = json.loads(output.read_text(encoding="utf-8"))
     assert result["mode"] == "mixed_watch"
     assert result["maze"] == "switch_maze"
-    assert result["checkpoint"] == str(checkpoint)
+    assert "checkpoint" not in result
     assert "order" not in result
-    assert set(result["conditions"]) == {"model", "model_with_hint"}
-    assert result["conditions"]["model"]["manual_moves"] == 0
-    assert result["conditions"]["model_with_hint"]["manual_moves"] == 1
+    assert set(result["conditions"]) == {"explorer", "explorer_with_hint"}
+    assert result["conditions"]["explorer"]["manual_moves"] == 0
+    assert result["conditions"]["explorer_with_hint"]["manual_moves"] == 1
     assert all(side["outcome"] == "step_limit" for side in result["conditions"].values())
+
+
+class _FailingPlanner:
+    def select_action(self, *_args: object, **_kwargs: object) -> Action:
+        raise AssertionError("static-wall model planner must not be called on switch-maze")
+
+
+def test_switch_maze_watch_uses_non_model_policy_even_with_checkpoint() -> None:
+    pair = Comparison(
+        seed=0, max_steps=5, control="silent", first=0,
+        watch=True, maze_kind="switch_maze", use_model=True,
+    )
+    assert pair.model_planner_enabled is False
+    assert {trial.condition for trial in pair.trials} == {
+        "explorer", "explorer_with_hint",
+    }
+    pair.advance_ai(_FailingPlanner())  # type: ignore[arg-type]
+    assert pair.trials[0].steps == pair.trials[1].steps == 1
+
+
+def test_switch_maze_watch_rejects_model_condition_explicitly() -> None:
+    pair = Comparison(
+        seed=0, max_steps=5, control="silent", first=0,
+        watch=True, maze_kind="switch_maze", use_model=True,
+    )
+    pair.trials[0].condition = "model"
+    with pytest.raises(RuntimeError, match="switch-maze"):
+        pair.advance_ai(_FailingPlanner())  # type: ignore[arg-type]
+
+
+def test_standard_watch_still_uses_model_planner() -> None:
+    pair = Comparison(
+        seed=42, max_steps=5, control="silent", first=0,
+        watch=True, maze_kind="standard", use_model=True,
+    )
+    assert pair.model_planner_enabled is True
+    assert {trial.condition for trial in pair.trials} == {
+        "model", "model_with_hint",
+    }
+
+
+def test_switch_maze_watch_starts_without_model_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
+    output = tmp_path / "switch_results.jsonl"
+    monkeypatch.setattr("sys.argv", [
+        "sound_comparison", "--watch", "--switch-maze", "--max-steps", "1",
+        "--step-ms", "10", "--checkpoint", str(tmp_path / "missing.pt"),
+        "--output", str(output),
+    ])
+    monkeypatch.setattr(pygame.time, "get_ticks", lambda: 0)
+    frames = iter([[pygame.event.Event(pygame.QUIT)]])
+    monkeypatch.setattr(pygame.event, "get", lambda: next(frames))
+    main()
+    assert output.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize("has_checkpoint", [True, False])
+def test_switch_maze_watch_loads_model_only_when_switching_to_static_maze(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_checkpoint: bool,
+) -> None:
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
+    checkpoint = tmp_path / "model.pt"
+    output = tmp_path / "results.jsonl"
+    monkeypatch.setattr("sys.argv", [
+        "sound_comparison", "--watch", "--switch-maze", "--max-steps", "1",
+        "--step-ms", "10", "--checkpoint", str(checkpoint), "--output", str(output),
+    ])
+    tick = 0
+    monkeypatch.setattr(pygame.time, "get_ticks", lambda: tick)
+
+    def scripted_frames():
+        nonlocal tick
+        tick = 10
+        yield []
+        # Only the switch back to a static maze should look for this file.
+        if has_checkpoint:
+            codec = StateCodec(9, 9)
+            save_checkpoint(
+                checkpoint, StateMLP(codec.state_size, hidden_sizes=(8,)),
+                codec=codec, training_config=TrainingConfig(epochs=1),
+            )
+        change = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_b)
+        yield [change]
+        tick = 20
+        yield []
+        yield [change, change, change]
+        tick = 30
+        yield []
+        yield [pygame.event.Event(pygame.QUIT)]
+
+    frames = scripted_frames()
+    monkeypatch.setattr(pygame.event, "get", lambda: next(frames))
+    main()
+    start, standard, end = map(json.loads, output.read_text(encoding="utf-8").splitlines())
+    for entry in (start, end):
+        assert entry["maze"] == "switch_maze"
+        assert set(entry["conditions"]) == {"explorer", "explorer_with_hint"}
+        assert "checkpoint" not in entry
+    assert standard["maze"] == "standard"
+    if has_checkpoint:
+        assert set(standard["conditions"]) == {"model", "model_with_hint"}
+        assert standard["checkpoint"] == str(checkpoint)
+    else:
+        assert set(standard["conditions"]) == {"explorer", "explorer_with_hint"}
+        assert "checkpoint" not in standard
 
 
 def test_learning_settings_apply_and_cancel_in_game(

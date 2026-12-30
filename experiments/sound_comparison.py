@@ -61,6 +61,12 @@ LABELS = {
     "explorer": "Explorer without audio",
     "explorer_with_hint": "Explorer + route hints",
 }
+MODEL_CONDITIONS = frozenset({"model", "model_with_hint", "model_with_audio"})
+
+
+def _supports_model(maze_size: int, maze_kind: MazeKind) -> bool:
+    # The 9x9 model predicts player/box positions with static walls.
+    return maze_size == 9 and maze_kind != "switch_maze"
 
 
 @dataclass
@@ -148,6 +154,7 @@ class Comparison:
             raise ValueError("large boards use the standard generated maze")
         self.watch = watch
         self.audio_hints = audio_hints
+        self.model_planner_enabled = watch and use_model and _supports_model(maze_size, self.maze_kind)
         if self.maze_kind == "switch_maze":
             layout = switch_maze(seed)
         elif self.maze_kind == "standard":
@@ -156,7 +163,7 @@ class Comparison:
             layout = generate_box_maze(seed, hard=self.maze_kind == "box_puzzle")
         conditions = (control, "hint")
         if watch:
-            baseline = "model" if maze_size == 9 and use_model else "explorer"
+            baseline = "model" if self.model_planner_enabled else "explorer"
             if audio_hints is None:
                 conditions = (baseline, "model_with_hint" if baseline == "model" else "explorer_with_hint")
             else:
@@ -216,10 +223,16 @@ class Comparison:
                     continue
             if trial.condition in ("audio_learner", "explorer", "explorer_with_hint"):
                 action = options[int(rng.integers(len(options)))]
-            else:
+            elif trial.condition in MODEL_CONDITIONS:
+                if self.maze_kind == "switch_maze":
+                    raise RuntimeError(
+                        "switch-maze walls change dynamically; the static-wall model planner cannot be used"
+                    )
                 assert planner is not None
                 observation = env.state.observation(width=env.width, height=env.height)
                 action = planner.select_action(observation, rng, first_actions=options)
+            else:
+                raise ValueError(f"unsupported watch condition: {trial.condition}")
             if cues is not None:
                 cue = cues[action]
             elif trial.condition in ("model_with_hint", "explorer_with_hint"):
@@ -366,14 +379,17 @@ def main() -> None:
     maze_options = parser.add_mutually_exclusive_group()
     maze_options.add_argument("--box-gate", action="store_true", help="use a maze with a one-push box gate")
     maze_options.add_argument("--box-puzzle", action="store_true", help="use a maze with a three-push box gate")
-    maze_options.add_argument("--switch-maze", action="store_true", help="park the box on a switch to open the door")
+    maze_options.add_argument(
+        "--switch-maze", action="store_true",
+        help="park the box on a switch to open the door (watch uses exploration, no model required)",
+    )
     parser.add_argument("--watch", action="store_true", help="watch both AIs move together")
     parser.add_argument("--listen", action="store_true", help="let the right AI choose from sounds learned in practice")
     parser.add_argument("--from-scratch", action="store_true", help="show the right AI learn from an empty memory")
     parser.add_argument("--maze-size", type=int, choices=(9, 25), default=9)
     parser.add_argument("--practice-moves", type=int, help="visible practice moves (default: 32, or 64 for 25x25)")
     parser.add_argument("--swap-tones", action="store_true", help="swap the major and minor signals before learning")
-    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT, help="model used by both AIs")
+    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT, help="model for static 9x9 mazes")
     parser.add_argument("--step-ms", type=int, default=350, help="milliseconds between AI moves")
     parser.add_argument("--output", type=Path, help="JSONL path for completed pairs")
     args = parser.parse_args()
@@ -405,7 +421,7 @@ def main() -> None:
     )
 
     planner = None
-    if args.watch and not large and not args.from_scratch:
+    if args.watch and not args.from_scratch and _supports_model(settings.maze_size, settings.maze_kind):
         try:
             planner = _load_planner(args.checkpoint)
         except FileNotFoundError as exc:
@@ -426,8 +442,7 @@ def main() -> None:
         sounds = {cue: pygame.sndarray.make_sound(pcm) for cue, pcm in waveforms.items()}
         comparison_caption = f"{APP_NAME} | Sound Hint Comparison"
         learning_caption = f"{APP_NAME} | Audio Learning"
-        learning_planner = None
-        tried_learning_checkpoint = False
+        tried_checkpoint = planner is not None
 
         def trial_audio(swapped: bool) -> tuple[dict[Cue, np.ndarray], dict[Cue, pygame.mixer.Sound]]:
             if not swapped:
@@ -438,7 +453,7 @@ def main() -> None:
             )
 
         def start_learning(selected: LearningSettings) -> LearningSettings | None:
-            nonlocal planner, audio_hints, active_sounds, learning_planner, tried_learning_checkpoint
+            nonlocal audio_hints, active_sounds
             pygame.display.set_caption(learning_caption)
             while True:
                 result = run_practice(
@@ -456,13 +471,6 @@ def main() -> None:
                 active_sounds = {cue: pygame.sndarray.make_sound(pcm) for cue, pcm in result.waveforms.items()}
                 break
             channel.stop()
-            if selected.maze_size == 9 and not tried_learning_checkpoint:
-                tried_learning_checkpoint = True
-                try:
-                    learning_planner = _load_planner(args.checkpoint)
-                except (OSError, TypeError, ValueError, RuntimeError) as exc:
-                    print(f"Using a baseline explorer: {exc}", file=sys.stderr)
-            planner = learning_planner if selected.maze_size == 9 else None
             pygame.display.set_caption(comparison_caption)
             return selected
 
@@ -487,6 +495,14 @@ def main() -> None:
         clock = pygame.time.Clock()
 
         def new_pair(config: LearningSettings, control: Control, first: int) -> Comparison:
+            nonlocal planner, tried_checkpoint
+            # B and F1 can both reach a static maze after a model-free start.
+            if args.watch and not tried_checkpoint and _supports_model(config.maze_size, config.maze_kind):
+                tried_checkpoint = True
+                try:
+                    planner = _load_planner(args.checkpoint)
+                except (OSError, TypeError, ValueError, RuntimeError) as exc:
+                    print(f"Using a baseline explorer: {exc}", file=sys.stderr)
             return Comparison(
                 config.seed, config.max_steps, control, first, watch=args.watch, maze_kind=config.maze_kind,
                 audio_hints=audio_hints, maze_size=config.maze_size, use_model=planner is not None,
@@ -557,14 +573,14 @@ def main() -> None:
                 if pair.watch and not paused and not saved:
                     now = pygame.time.get_ticks()
                     if now >= next_move:
-                        cue = pair.advance_ai(planner)
+                        cue = pair.advance_ai(planner if pair.model_planner_enabled else None)
                         if cue is not None:
                             channel.play(active_sounds[cue])
                         next_move = now + settings.step_ms
                 if not saved:
                     result = pair.result()
                     if result is not None:
-                        if planner is not None:
+                        if planner is not None and pair.model_planner_enabled:
                             result["checkpoint"] = str(args.checkpoint)
                         log.write(json.dumps(result) + "\n")
                         log.flush()

@@ -34,7 +34,7 @@ def main() -> None:
         "--layout", choices=(*CHALLENGE_LAYOUTS, *generators),
         help="select a fixed challenge or a procedurally generated maze",
     )
-    parser.add_argument("--watch", action="store_true", help="watch the AI play automatically")
+    parser.add_argument("--watch", action="store_true", help="watch the AI on layouts with static walls")
     parser.add_argument(
         "--next-maze-on-best", action="store_true",
         help="advance to the next random maze after an optimal clear",
@@ -53,6 +53,11 @@ def main() -> None:
     maze_generator = generators.get(args.layout)
     if args.seed is not None and args.seed < 0:
         parser.error("--seed must be non-negative")
+    if args.watch and args.layout == "switch-maze":
+        parser.error(
+            "the watch model assumes static walls. For switch-maze, run "
+            "python -m experiments.sound_comparison --watch --switch-maze"
+        )
     if args.next_maze_on_best and not (args.watch and maze_generator):
         parser.error("--next-maze-on-best requires --watch with a random maze layout")
 
