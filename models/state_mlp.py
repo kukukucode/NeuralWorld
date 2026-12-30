@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -101,6 +101,34 @@ def _mean_loss(
     return total_loss / total_examples
 
 
+def _validate_resume_training_config(
+    saved_config: Any, config: TrainingConfig
+) -> None:
+    """Reject resume runs whose training settings differ from the checkpoint."""
+
+    if not isinstance(saved_config, dict):
+        raise ValueError(
+            "training checkpoint is missing training_config; "
+            "cannot verify resume compatibility"
+        )
+    current = asdict(config)
+    mismatches = []
+    for field_info in fields(TrainingConfig):
+        name = field_info.name
+        if name == "epochs":
+            continue
+        saved_value = saved_config.get(name, "<missing>")
+        if saved_value != current[name]:
+            mismatches.append(
+                f"{name}: checkpoint={saved_value!r}, current={current[name]!r}"
+            )
+    if mismatches:
+        raise ValueError(
+            "cannot resume with changed training settings "
+            f"({'; '.join(mismatches)}); only epochs may differ"
+        )
+
+
 def train_model(
     model: StateMLP,
     train: TransitionDataset,
@@ -110,6 +138,7 @@ def train_model(
     device: str | torch.device = "cpu",
     checkpoint_path: str | Path | None = None,
     resume_from: str | Path | None = None,
+    checkpoint_every_epochs: int = 1,
 ) -> TrainingResult:
     """Train deterministically and restore the best validation checkpoint.
 
@@ -123,20 +152,29 @@ def train_model(
       generator state in their ``extra`` payload, and those are restored
       too, so a resumed run keeps the pre-interruption best model and
       continues the same shuffle sequence as an uninterrupted run.
-      (Checkpoints written by older code lack those extras and fall back
-      to a freshly seeded generator and a fresh best tracker.)
-    - ``checkpoint_path``: after training, save a training checkpoint
-      (model, optimizer, RNG state, epoch count) to this path.  This is in
-      addition to the inference checkpoint written by ``save_checkpoint``.
+      The checkpoint's recorded ``training_config`` must match ``config``
+      for every field except ``epochs`` (which may only be extended);
+      optimizer hyperparameters are applied from ``config`` after restore
+      so the effective optimizer settings and recorded config stay equal.
+    - ``checkpoint_path``: save a training checkpoint (model, optimizer,
+      RNG state, epoch count, best-so-far tracker) at the end of every
+      ``checkpoint_every_epochs`` completed epochs (default: every epoch)
+      and again at training completion if needed.  Writes are atomic, so
+      a failed save keeps the last valid checkpoint.  If training is
+      interrupted mid-epoch, resuming restores the last saved epoch
+      boundary and discards work after it.  This is in addition to the
+      inference checkpoint written by ``save_checkpoint``.
 
     The two kinds of weights are kept separate (NW-01/NW-02): the training
     checkpoint stores the *final* epoch's model weights together with the
     final optimizer state — the consistent pair a resume needs — plus the
-    best-so-far weights in ``extra``.  Only after that checkpoint is
+    best-so-far weights in ``extra``.  Only after the final checkpoint is
     written are the best weights loaded back into ``model`` for inference.
     """
 
     config.validate()
+    if checkpoint_every_epochs < 1:
+        raise ValueError("checkpoint_every_epochs must be positive")
     device = torch.device(device)
     torch.manual_seed(config.seed)
     np.random.seed(config.seed)
@@ -164,14 +202,28 @@ def train_model(
         restored = load_training_checkpoint(
             resume_from, model, optimizer=optimizer, map_location=device
         )
+        extra = restored.get("extra") or {}
+        _validate_resume_training_config(extra.get("training_config"), config)
         start_epoch = int(restored["epoch"] or 0)
+        if start_epoch < 0:
+            raise ValueError(f"checkpoint epoch must be non-negative: {start_epoch}")
+        if start_epoch > config.epochs:
+            raise ValueError(
+                f"checkpoint has completed {start_epoch} epochs, "
+                f"which exceeds config.epochs={config.epochs}"
+            )
+        # optimizer.load_state_dict() restores the saved param groups, so
+        # re-apply the validated config to guarantee that the effective
+        # optimizer hyperparameters match what will be recorded on save.
+        for group in optimizer.param_groups:
+            group["lr"] = config.learning_rate
+            group["weight_decay"] = config.weight_decay
         best_epoch = start_epoch
         model.to(device)
         # NW-02/NW-04: restore the best-so-far tracker and the DataLoader
         # generator state saved by a previous train_model checkpoint, so
         # resuming neither forgets the pre-interruption best model nor
         # restarts the shuffle sequence from the seed.
-        extra = restored.get("extra") or {}
         if extra.get("best_state") is not None and extra.get("best_loss") is not None:
             best_loss = float(extra["best_loss"])
             best_epoch = int(extra.get("best_epoch", start_epoch))
@@ -180,6 +232,23 @@ def train_model(
         if generator_state is not None:
             generator.set_state(generator_state.cpu())
 
+    def save_state(completed_epoch: int) -> None:
+        assert checkpoint_path is not None
+        save_training_checkpoint(
+            checkpoint_path,
+            model,
+            optimizer=optimizer,
+            epoch=completed_epoch,
+            extra={
+                "training_config": asdict(config),
+                "best_epoch": best_epoch,
+                "best_loss": best_loss if best_state is not None else None,
+                "best_state": deepcopy(best_state) if best_state is not None else None,
+                "dataloader_generator_state": generator.get_state(),
+            },
+        )
+
+    last_saved_epoch: int | None = None
     for epoch in range(start_epoch, config.epochs):
         model.train()
         total_loss = 0.0
@@ -211,25 +280,21 @@ def train_model(
             best_epoch = epoch
             best_state = deepcopy(model.state_dict())
 
-    if checkpoint_path is not None:
-        # NW-01: save the training checkpoint *before* restoring the best
-        # weights, so it holds the final epoch's model weights paired with
-        # the final optimizer state (a consistent resume point).  The best
-        # weights travel separately in ``extra`` (NW-02), together with the
-        # DataLoader generator state (NW-04).
-        save_training_checkpoint(
-            checkpoint_path,
-            model,
-            optimizer=optimizer,
-            epoch=config.epochs,
-            extra={
-                "training_config": asdict(config),
-                "best_epoch": best_epoch,
-                "best_loss": best_loss if best_state is not None else None,
-                "best_state": deepcopy(best_state) if best_state is not None else None,
-                "dataloader_generator_state": generator.get_state(),
-            },
-        )
+        completed_epoch = epoch + 1
+        if (
+            checkpoint_path is not None
+            and completed_epoch % checkpoint_every_epochs == 0
+        ):
+            # NW-01: save the training checkpoint *before* restoring the
+            # best weights, so it holds this completed epoch's model
+            # weights paired with its optimizer state (a consistent resume
+            # point).  The best weights travel separately in ``extra``
+            # (NW-02), together with the DataLoader generator state (NW-04).
+            save_state(completed_epoch)
+            last_saved_epoch = completed_epoch
+
+    if checkpoint_path is not None and last_saved_epoch != config.epochs:
+        save_state(config.epochs)
     if best_state is not None:
         model.load_state_dict(best_state)
     return TrainingResult(tuple(train_history), tuple(validation_history), best_epoch)

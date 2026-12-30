@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import random
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import numpy as np
@@ -95,21 +96,33 @@ def save_training_checkpoint(
     extra: dict[str, Any] | None = None,
     include_rng: bool = True,
 ) -> Path:
-    """Save model, optimizer, epoch, extras, and (by default) RNG state."""
+    """Save model, optimizer, epoch, extras, and (by default) RNG state.
+
+    The payload is written to a temporary file next to ``path`` and then
+    atomically replaced, so an interrupted or failed save leaves any
+    previously valid checkpoint intact.
+    """
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "format_version": FORMAT_VERSION,
-            "model_state": model.state_dict(),
-            "optimizer_state": optimizer.state_dict() if optimizer is not None else None,
-            "epoch": epoch,
-            "extra": dict(extra or {}),
-            "rng_state": capture_rng_state() if include_rng else None,
-        },
-        path,
-    )
+    payload = {
+        "format_version": FORMAT_VERSION,
+        "model_state": model.state_dict(),
+        "optimizer_state": optimizer.state_dict() if optimizer is not None else None,
+        "epoch": epoch,
+        "extra": dict(extra or {}),
+        "rng_state": capture_rng_state() if include_rng else None,
+    }
+    # Each save owns its temporary file, even when two runs share a directory.
+    temporary = NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
+    temp_path = Path(temporary.name)
+    try:
+        with temporary:
+            torch.save(payload, temporary)
+        # Windows requires the file to be closed before replacement.
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return path
 
 
