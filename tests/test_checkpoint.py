@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 from dataclasses import replace
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import pytest
@@ -328,6 +329,16 @@ def test_resume_applies_config_over_stale_saved_optimizer_lr(
         assert group["lr"] == 0.5
 
 
+def test_save_preserves_neighboring_checkpoint_with_tmp_suffix(tmp_path: Path) -> None:
+    model = make_model()
+    neighbor = save_training_checkpoint(tmp_path / "training.pt.tmp", model, epoch=1)
+    original = neighbor.read_bytes()
+    checkpoint = save_training_checkpoint(tmp_path / "training.pt", model, epoch=2)
+    assert neighbor.read_bytes() == original
+    assert load_training_checkpoint(checkpoint, make_model())["epoch"] == 2
+    assert set(tmp_path.iterdir()) == {checkpoint, neighbor}
+
+
 def test_failed_checkpoint_save_preserves_existing_checkpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -336,8 +347,8 @@ def test_failed_checkpoint_save_preserves_existing_checkpoint(
     save_training_checkpoint(checkpoint, model, epoch=1, extra={"note": "valid"})
     original_bytes = checkpoint.read_bytes()
 
-    def failing_save(payload: object, target: object, *args: object, **kwargs: object) -> None:
-        Path(target).write_bytes(b"partial")
+    def failing_save(payload: object, target: BinaryIO, *args: object, **kwargs: object) -> None:
+        target.write(b"partial")
         raise OSError("disk full")
 
     monkeypatch.setattr(torch, "save", failing_save)
@@ -345,7 +356,7 @@ def test_failed_checkpoint_save_preserves_existing_checkpoint(
         save_training_checkpoint(checkpoint, model, epoch=2, extra={"note": "new"})
 
     assert checkpoint.read_bytes() == original_bytes
-    assert not (tmp_path / "training.pt.tmp").exists()
+    assert set(tmp_path.iterdir()) == {checkpoint}
     info = load_training_checkpoint(checkpoint, make_model())
     assert info["epoch"] == 1
     assert info["extra"] == {"note": "valid"}

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import random
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import numpy as np
@@ -112,9 +113,13 @@ def save_training_checkpoint(
         "extra": dict(extra or {}),
         "rng_state": capture_rng_state() if include_rng else None,
     }
-    temp_path = path.with_name(path.name + ".tmp")
+    # Each save owns its temporary file, even when two runs share a directory.
+    temporary = NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
+    temp_path = Path(temporary.name)
     try:
-        torch.save(payload, temp_path)
+        with temporary:
+            torch.save(payload, temporary)
+        # Windows requires the file to be closed before replacement.
         temp_path.replace(path)
     finally:
         temp_path.unlink(missing_ok=True)
